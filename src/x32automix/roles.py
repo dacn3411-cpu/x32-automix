@@ -128,12 +128,17 @@ ROLE_KEYS = list(ROLES.keys())
 LABEL_TO_KEY = {p.label: p.key for p in ROLES.values()}
 
 
-# Keyword table used to guess roles from file / channel names.
+# Keyword table used to guess roles from file / channel names, checked in
+# order. Vocal words come first so "Gtr Vox" / "기타 보컬" stay vocals; the
+# generic words "lead" / "back" come last so "Lead Guitar", "Lead Synth" and
+# "Talkback" are not taken for vocals. "=word" matches a whole token only, as
+# do ASCII words of 3 letters or fewer; longer words match anywhere.
 _GUESS = [
-    ("backing_vocal", ["bv", "bgv", "back", "cho", "chor", "코러스", "백보컬", "찬양대", "성가대", "choir"]),
-    ("lead_vocal", ["lead", "vox", "vocal", "vo", "보컬", "싱어", "인도"]),
+    ("backing_vocal", ["bv", "bgv", "backing", "back vox", "back vocal", "cho", "chorus", "코러스", "백보컬",
+                       "찬양대", "성가대", "choir"]),
+    ("lead_vocal", ["vox", "vocal", "vo", "보컬", "싱어", "인도"]),
     ("speech", ["speech", "mc", "pastor", "talk", "sermon", "설교", "말씀", "사회", "목사", "강의"]),
-    ("kick", ["kick", "kik", "bd", "bassdrum", "킥"]),
+    ("kick", ["kick", "kik", "bd", "bassdrum", "bass drum", "킥"]),
     ("snare", ["snare", "snr", "sn", "스네어"]),
     ("hihat", ["hihat", "hi-hat", "hh", "hat", "하이햇"]),
     ("tom", ["tom", "floor", "ft", "탐", "플로어"]),
@@ -147,6 +152,8 @@ _GUESS = [
     ("brass", ["sax", "tp", "trumpet", "tb", "trombone", "brass", "horn", "flute", "fl", "색소폰", "트럼펫", "관악"]),
     ("strings", ["vn", "violin", "vc", "cello", "viola", "string", "바이올린", "첼로", "현악"]),
     ("percussion", ["perc", "conga", "cajon", "shaker", "퍼커션", "카혼", "젬베"]),
+    ("backing_vocal", ["=back"]),
+    ("lead_vocal", ["=lead"]),
 ]
 
 
@@ -158,7 +165,10 @@ def guess_role(name: str) -> str:
     tokens = set(re.split(r"[^0-9a-z가-힣]+", low))
     for key, words in _GUESS:
         for w in words:
-            if len(w) <= 3 and w.isascii():
+            if w.startswith("="):
+                if w[1:] in tokens:
+                    return key
+            elif len(w) <= 3 and w.isascii():
                 if w in tokens:
                     return key
             elif w in low:

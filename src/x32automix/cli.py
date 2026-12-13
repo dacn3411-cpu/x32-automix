@@ -8,12 +8,12 @@ import sys
 from . import __version__
 from .engine import MixSettings, Project, analyze, render
 from .roles import ROLES
-from .sources import discover
+from .sources import SourceError, discover
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="x32automix-cli", description="X32 멀티트랙 자동 믹스")
-    ap.add_argument("inputs", nargs="+", help="X-Live 세션 폴더 또는 WAV 파일/폴더")
+    ap.add_argument("inputs", nargs="*", help="X-Live 세션 폴더 또는 WAV 파일/폴더")
     ap.add_argument("-o", "--output", default="mix.wav")
     ap.add_argument("--roles", help="역할 템플릿 JSON (GUI에서 저장한 파일)")
     ap.add_argument("--set", action="append", default=[], metavar="CH=ROLE",
@@ -31,18 +31,31 @@ def main(argv=None) -> int:
         for k, p in ROLES.items():
             print(f"{k:16s} {p.label}")
         return 0
-    proj = Project(discover(a.inputs))
+    if not a.inputs:
+        ap.error("입력 파일 또는 폴더를 지정하세요.")
+    sets = []
+    for s in a.set:
+        ch, sep, role = s.partition("=")
+        if not sep or not ch.strip().isdigit():
+            ap.error(f"--set 형식은 번호=역할 입니다 (예: 1=kick): {s}")
+        if role not in ROLES:
+            ap.error(f"알 수 없는 역할: {role} (--list-roles 참고)")
+        sets.append((int(ch), role))
+    try:
+        proj = Project(discover(a.inputs))
+    except SourceError as e:
+        ap.error(str(e))
+    for ch, _ in sets:
+        if not 1 <= ch <= len(proj.tracks):
+            ap.error(f"트랙 번호는 1~{len(proj.tracks)} 사이여야 합니다: {ch}")
     print(f"{len(proj.tracks)}개 트랙, {proj.duration_s:.1f}초, {proj.fs} Hz")
     analyze(proj, lambda f, m: print(f"\r{m}", end="", file=sys.stderr))
     print(file=sys.stderr)
     if a.roles:
         with open(a.roles, encoding="utf-8") as f:
             proj.apply_template(json.load(f))
-    for s in a.set:
-        ch, role = s.split("=", 1)
-        if role not in ROLES:
-            ap.error(f"알 수 없는 역할: {role} (--list-roles 참고)")
-        proj.tracks[int(ch) - 1].role = role
+    for ch, role in sets:
+        proj.tracks[ch - 1].role = role
     for i, t in enumerate(proj.tracks, 1):
         print(f"{i:3d} {t.name:24s} {ROLES[t.role].label}")
     st = MixSettings(target_lufs=a.target, start_s=a.start, duration_s=a.duration,

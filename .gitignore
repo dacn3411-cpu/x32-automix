@@ -7,3 +7,5 @@ dist/
 *.wav
 *.flac
 !tests/**/*.wav
+.venv/
+run_log.txt

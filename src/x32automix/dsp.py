@@ -92,21 +92,47 @@ class OnePole:
         return y
 
 
-class AttackRelease:
-    """Asymmetric smoother for a control signal.
+class ReleaseHold:
+    """y[n] = max(x[n], a * y[n-1]) for a non-negative control signal.
 
-    Rising values follow the attack time, falling values the release time.
-    Implemented as max(lp_attack(x), lp_release(x)): on a rise the fast filter
-    wins, on a fall the slow one does. It is a close, fully vectorised stand-in
-    for the classic per-sample branching smoother.
+    Peak hold with exponential release: after any peak, however short, the
+    output decays from that peak at the release time constant. Vectorised in the
+    log domain: log y[n] = n*log(a) + cummax(log x[k] - k*log(a)).
+    """
+
+    CHUNK = 4096  # keeps k*log(a) far from float overflow even for tiny release times
+
+    def __init__(self, fs: float, release_ms: float, init: float = 0.0):
+        self.la = math.log(one_pole_coef(fs, release_ms))
+        self.prev = float(init)
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        out = np.empty(len(x))
+        for s in range(0, len(x), self.CHUNK):
+            c = np.maximum(x[s:s + self.CHUNK], 0.0)
+            k = np.arange(len(c))
+            with np.errstate(divide="ignore"):
+                m = np.maximum.accumulate(np.log(c) - k * self.la)
+                m = np.maximum(m, math.log(self.prev) + self.la if self.prev > 0 else -np.inf)
+            y = np.exp(m + k * self.la)
+            out[s:s + len(c)] = y
+            self.prev = float(y[-1])
+        return out
+
+
+class AttackRelease:
+    """Asymmetric smoother for a non-negative control signal.
+
+    Rises follow a one-pole attack; falls decay from the reached peak at the
+    release time (ReleaseHold), so short transients keep their full release.
     """
 
     def __init__(self, fs: float, attack_ms: float, release_ms: float, init: float = 0.0):
         self.att = OnePole(fs, attack_ms, init)
-        self.rel = OnePole(fs, release_ms, init)
+        self.rel = ReleaseHold(fs, release_ms, init)
 
     def __call__(self, x: np.ndarray) -> np.ndarray:
-        return np.maximum(self.att(x), self.rel(x))
+        return self.rel(self.att(x))
 
 
 # ---------------------------------------------------------------- dynamics
@@ -120,7 +146,8 @@ class Compressor:
         self.ratio = max(ratio, 1.0)
         self.knee = knee_db
         self.makeup = makeup_db
-        self.det = OnePole(fs, rms_ms)
+        self.fs, self.rms_ms = fs, rms_ms
+        self.dets: list[OnePole] = []  # one RMS detector per channel, created on first block
         self.smooth = AttackRelease(fs, attack_ms, release_ms)
         self.last_gr_db = np.zeros(0)
 
@@ -135,8 +162,11 @@ class Compressor:
         return gr
 
     def __call__(self, x: np.ndarray) -> np.ndarray:
-        power = x ** 2 if x.ndim == 1 else np.max(x ** 2, axis=1)
-        p = self.det(power)
+        xs = x[:, None] if x.ndim == 1 else x
+        if not self.dets:
+            self.dets = [OnePole(self.fs, self.rms_ms) for _ in range(xs.shape[1])]
+        # stereo link: loudest channel's RMS (not the RMS of per-sample maxima)
+        p = np.max([d(xs[:, c] ** 2) for c, d in enumerate(self.dets)], axis=0)
         level = 10 * np.log10(np.maximum(p, EPS)) + 3.01  # RMS of a sine reads as its peak
         gr = self.smooth(self.gain_reduction_db(level))
         self.last_gr_db = gr
@@ -160,22 +190,56 @@ class Gate:
         return x * (self.floor + (1 - self.floor) * g)
 
 
-class LookaheadLimiter:
-    """Brick-wall stereo limiter with look-ahead. Output is delayed by `delay` samples.
+class TruePeak:
+    """Streaming 4x-oversampled peak detector (BS.1770-4 style interpolation).
 
-    For input sample i the required reduction r[i] (dB) is computed;
+    Returns the input delayed by `H` samples together with, for every delayed
+    sample i, the largest absolute value (over channels) of the interpolated
+    signal in (i-1, i]. The delay gives the FIR the future samples it needs.
+    """
+
+    OS = 4
+
+    def __init__(self, channels: int = 2, taps_per_phase: int = 12):
+        self.h = signal.firwin(self.OS * taps_per_phase + 1, 1.0 / self.OS) * self.OS
+        self.D = (len(self.h) - 1) // 2
+        self.H = self.D // self.OS + 1
+        self.hist = np.zeros((2 * self.H, channels))
+
+    def __call__(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        n = len(x)
+        xe = np.concatenate([self.hist, x])
+        self.hist = xe[-2 * self.H:]
+        if n == 0:
+            return x, np.zeros(0)
+        up = np.abs(signal.upfirdn(self.h, xe, up=self.OS, axis=0))
+        idx = self.OS * (self.H + np.arange(n)) + self.D
+        tp = np.max([up[idx - s] for s in range(self.OS)], axis=0)
+        return xe[self.H:self.H + n], np.max(tp, axis=1)
+
+    def flush(self) -> np.ndarray:
+        """Peaks of the last H samples still held back."""
+        return self(np.zeros((self.H, self.hist.shape[1])))[1]
+
+
+class LookaheadLimiter:
+    """Brick-wall stereo limiter with look-ahead on the 4x true peak.
+
+    Output is delayed by `delay` samples. For input sample i the required
+    reduction r[i] (dB) comes from its true (inter-sample) peak;
     h[k] = max(r[k .. k+L-1]) (forward max), a[i] = mean(h[i-L+1 .. i]).
-    Every h in that mean covers i, so a[i] >= r[i]: the ceiling is never
-    exceeded and gain changes ramp over L samples (no clicks). A release
-    smoother is layered on top. A final clip catches float rounding only.
+    Every h in that mean covers i, so a[i] >= r[i] and gain changes ramp over
+    L samples (no clicks). A peak-hold release sits on top. A final clip
+    catches float rounding only.
     """
 
     def __init__(self, fs, ceiling_db=-1.0, lookahead_ms=5.0, release_ms=80.0, channels=2):
         self.ceiling_db = ceiling_db
         self.ceiling = float(db_to_lin(ceiling_db))
         self.L = max(int(fs * lookahead_ms / 1000), 2)
-        self.delay = self.L
-        self.rel = OnePole(fs, release_ms)
+        self.tp = TruePeak(channels)
+        self.delay = self.L + self.tp.H
+        self.rel = ReleaseHold(fs, release_ms)
         self.r_hist = np.zeros(2 * self.L)
         self.x_hist = np.zeros((self.L, channels))
         self.channels = channels
@@ -185,7 +249,7 @@ class LookaheadLimiter:
         if n == 0:
             return x
         L = self.L
-        peak = np.max(np.abs(x), axis=1)
+        x, peak = self.tp(x)
         r = np.maximum(0.0, lin_to_db(peak) - self.ceiling_db)
         r_all = np.concatenate([self.r_hist, r])  # index 0 == stream pos t0-2L
         hc = maximum_filter1d(r_all, size=L, mode="nearest")
@@ -193,7 +257,7 @@ class LookaheadLimiter:
         c = np.concatenate([[0.0], np.cumsum(h)])
         i = np.arange(L, L + n)  # output sample indices in r_all coordinates
         a = (c[i + 1] - c[i - L + 1]) / L
-        gr = np.maximum(a, self.rel(a))
+        gr = self.rel(a)
         x_all = np.concatenate([self.x_hist, x])
         y = x_all[:n] * db_to_lin(-gr)[:, None]
         self.x_hist = x_all[n:]
@@ -214,10 +278,11 @@ def make_reverb_ir(fs: float, seconds: float = 1.8, predelay_ms: float = 20.0, s
     env = np.exp(-6.91 * t / seconds)  # -60 dB at `seconds`
     ir = rng.standard_normal((n, 2)) * env[:, None]
     # progressively darker: blend with a low-passed copy as time goes on
-    lp = signal.sosfilt(signal.butter(2, 3000, fs=fs, output="sos"), ir, axis=0)
+    lp = signal.sosfilt(signal.butter(2, min(3000, fs * 0.4), fs=fs, output="sos"), ir, axis=0)
     mix = np.clip(t / seconds * 2, 0, 1)[:, None]
     ir = (1 - mix) * ir + mix * lp
-    ir = signal.sosfilt(signal.butter(2, [200, 9000], btype="band", fs=fs, output="sos"), ir, axis=0)
+    band = [200, min(9000, fs * 0.45)]
+    ir = signal.sosfilt(signal.butter(2, band, btype="band", fs=fs, output="sos"), ir, axis=0)
     pre = int(fs * predelay_ms / 1000)
     ir = np.concatenate([np.zeros((pre, 2)), ir])
     ir /= np.sqrt(np.sum(ir ** 2) / 2)  # unit energy per channel
@@ -305,6 +370,8 @@ class LoudnessMeter:
 
 
 def integrated_loudness(x: np.ndarray, fs: float) -> float:
+    if x.ndim == 2 and x.shape[1] == 1:
+        x = x[:, 0]
     m = LoudnessMeter(fs, 1 if x.ndim == 1 else x.shape[1])
     m.add(x)
     return m.integrated()

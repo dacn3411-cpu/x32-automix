@@ -52,39 +52,69 @@ def _info(p: Path):
         raise SourceError(f"오디오 파일을 읽을 수 없습니다: {p.name} ({e})") from e
 
 
+def _list_dir(d: Path) -> list[Path]:
+    """Directory entries, or [] for folders we may not read (e.g. System Volume Information)."""
+    try:
+        return sorted(d.iterdir())
+    except OSError:
+        return []
+
+
+def _is_session(d: Path) -> bool:
+    try:
+        return d.is_dir() and any(_XLIVE_FILE.match(f.name) and f.is_file() for f in _list_dir(d))
+    except OSError:
+        return False
+
+
 def find_xlive_sessions(folder: Path) -> list[Path]:
-    """Sub-folders of `folder` that look like X-Live sessions."""
+    """X-Live sessions below `folder`: its sub-folders, or <card>/X_LIVE/<session>."""
     out = []
-    for d in sorted(folder.iterdir()):
-        if d.is_dir() and any(_XLIVE_FILE.match(f.name) for f in d.iterdir() if f.is_file()):
+    for d in _list_dir(folder):
+        if _is_session(d):
             out.append(d)
+        elif d.is_dir() and d.name.upper() == "X_LIVE":
+            out.extend(s for s in _list_dir(d) if _is_session(s))
     return out
 
 
 def discover(paths: list[str | Path]) -> list[Stream]:
     """Turn user-selected files/folders into streams."""
     streams: list[Stream] = []
+    picked_files: list[Path] = []
     for raw in paths:
         p = Path(raw)
         if p.is_dir():
-            files = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in AUDIO_EXT
-                           and not f.name.startswith("._"))
+            files = [f for f in _list_dir(p) if f.is_file() and f.suffix.lower() in AUDIO_EXT
+                     and not f.name.startswith("._")]
             if not files:
                 sessions = find_xlive_sessions(p)
+                if len(sessions) == 1:
+                    streams.append(_xlive_stream([f for f in _list_dir(sessions[0])
+                                                  if _XLIVE_FILE.match(f.name) and f.is_file()]))
+                    continue
                 if sessions:
                     names = ", ".join(s.name for s in sessions[:10])
                     raise SourceError(
                         "이 폴더에는 여러 X-Live 세션이 있습니다. 세션 폴더 하나를 선택하세요: " + names)
                 raise SourceError(f"폴더에 오디오 파일이 없습니다: {p}")
             xl = [f for f in files if _XLIVE_FILE.match(f.name)]
-            if xl and len(xl) == len(files):
+            if xl:  # a session folder; other audio in it (e.g. an earlier mix.wav) is ignored
                 streams.append(_xlive_stream(xl))
             else:
                 streams.extend(_single_stream(f) for f in files)
         elif p.is_file():
-            streams.append(_single_stream(p))
+            picked_files.append(p)
         else:
             raise SourceError(f"경로를 찾을 수 없습니다: {p}")
+    # files picked one by one: X-Live parts from the same folder are still one recording
+    groups: dict[Path, list[Path]] = {}
+    for f in picked_files:
+        if _XLIVE_FILE.match(f.name):
+            groups.setdefault(f.parent, []).append(f)
+        else:
+            streams.append(_single_stream(f))
+    streams.extend(_xlive_stream(g) for g in groups.values())
     if not streams:
         raise SourceError("선택한 항목에서 오디오를 찾지 못했습니다.")
     rates = {s.samplerate for s in streams}
@@ -100,6 +130,11 @@ def _single_stream(f: Path) -> Stream:
 
 def _xlive_stream(files: list[Path]) -> Stream:
     files = sorted(files, key=lambda f: int(f.stem, 16))
+    nums = [int(f.stem, 16) for f in files]
+    missing = sorted(set(range(nums[0], nums[-1] + 1)) - set(nums))
+    if missing:
+        raise SourceError("X-Live 세션에서 빠진 파일이 있습니다: "
+                          + ", ".join(f"{m:08X}.WAV" for m in missing[:5]))
     infos = [_info(f) for f in files]
     ch = {i.channels for i in infos}
     sr = {i.samplerate for i in infos}
@@ -129,10 +164,10 @@ class StreamReader:
             self.fh.seek(pos)
 
     def read(self, n: int) -> np.ndarray:
-        out = np.zeros((n, self.s.channels), dtype=np.float32)
+        out = np.zeros((n, self.s.channels))
         got = 0
         while got < n and self.fh is not None:
-            d = self.fh.read(n - got, dtype="float32", always_2d=True)
+            d = self.fh.read(n - got, dtype="float64", always_2d=True)
             out[got:got + len(d)] = d
             got += len(d)
             if got < n:  # end of this file -> next one
@@ -151,7 +186,13 @@ class MultiReader:
     """Reads the same time span from several streams at once."""
 
     def __init__(self, streams: list[Stream], start: int = 0):
-        self.readers = [StreamReader(s, start) for s in streams]
+        self.readers: list[StreamReader] = []
+        try:
+            for s in streams:
+                self.readers.append(StreamReader(s, start))
+        except BaseException:
+            self.close()
+            raise
 
     def read(self, n: int) -> list[np.ndarray]:
         return [r.read(n) for r in self.readers]

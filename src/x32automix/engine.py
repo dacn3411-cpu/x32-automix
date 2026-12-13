@@ -186,7 +186,7 @@ def analyze(project: Project, progress: ProgressFn | None = None,
     st_levels: list[list[np.ndarray]] = [[] for _ in range(nt)]
     nper = 4096
     psd_acc = np.zeros((nper // 2 + 1, nt))
-    remainder = [np.zeros(0, dtype=np.float32) for _ in range(nt)]
+    remainder = [np.zeros(0) for _ in range(nt)]
     done = 0
     t0 = time.time()
     with MultiReader(project.streams) as rd:
@@ -197,7 +197,9 @@ def analyze(project: Project, progress: ProgressFn | None = None,
             for ti, t in enumerate(project.tracks):
                 x = blocks[t.stream][:, t.channel]
                 peaks[ti] = max(peaks[ti], float(np.max(np.abs(x))) if len(x) else 0.0)
-                meters[ti].add(x.astype(np.float64))
+                meters[ti].add(x)
+                # shorter files are zero-padded to the project length: keep that out of the level stats
+                x = x[: max(0, project.streams[t.stream].frames - done)]
                 xx = np.concatenate([remainder[ti], x])
                 m = len(xx) // st_len
                 if m:
@@ -264,6 +266,29 @@ def corrective_eq(stats: TrackStats, preset: RolePreset, max_cuts: int = 3) -> l
     return cuts
 
 
+def hpf_level_correction_db(stats: TrackStats, hpf_hz: float | None) -> float:
+    """How much the strip's HPF lowers this track's level, estimated from its spectrum.
+
+    Gate/comp thresholds come from the raw signal but act after the HPF; low
+    bleed (e.g. PA subs in a vocal mic) would otherwise leave the comp idle.
+    """
+    if not hpf_hz or not stats.band_db:
+        return 0.0
+    f = np.asarray(stats.band_freqs)
+    p = 10 ** (np.asarray(stats.band_db) / 10) * f  # band power ~ PSD * bandwidth (const-Q)
+    h2 = 1 / (1 + (hpf_hz / f) ** 8)  # 4th-order Butterworth |H|^2
+    if p.sum() <= 0:
+        return 0.0
+    return float(10 * np.log10(max((p * h2).sum() / p.sum(), 1e-6)))
+
+
+def _auto_pans(tracks: list[Track], pr: RolePreset) -> dict[str, float]:
+    n = len(tracks)
+    positions = np.linspace(-pr.spread, pr.spread, n) if n > 1 and pr.spread > 0 else np.zeros(n)
+    return {t.key: (t.pan if t.pan is not None else float(np.clip(pr.pan + pos, -1, 1)))
+            for t, pos in zip(tracks, positions)}
+
+
 def plan(project: Project) -> dict[str, StripPlan]:
     if not project.analyzed:
         raise RuntimeError("analyze() first")
@@ -274,15 +299,16 @@ def plan(project: Project) -> dict[str, StripPlan]:
             groups.setdefault(t.role, []).append(t)
     for role, tracks in groups.items():
         pr = ROLES[role]
-        n = len(tracks)
-        positions = np.linspace(-pr.spread, pr.spread, n) if n > 1 and pr.spread > 0 else np.zeros(n)
-        for t, pos in zip(tracks, positions):
+        pans = _auto_pans(tracks, pr)
+        for t in tracks:
             st = t.stats or TrackStats()
+            corr = hpf_level_correction_db(st, pr.hpf_hz)
+            loud, noise = st.loud_db + corr, st.noise_db + corr
             gate_thr = None
-            if pr.gate and st.loud_db - st.noise_db > 12:
-                gate_thr = st.noise_db + 0.5 * (st.loud_db - st.noise_db)
-            comp_thr = st.loud_db - pr.comp_depth_db if np.isfinite(st.loud_db) else None
-            pan = t.pan if t.pan is not None else float(np.clip(pr.pan + pos, -1, 1))
+            if pr.gate and loud - noise > 12:
+                gate_thr = noise + 0.5 * (loud - noise)
+            comp_thr = loud - pr.comp_depth_db if np.isfinite(loud) else None
+            pan = pans[t.key]
             plans[t.key] = StripPlan(
                 hpf_hz=pr.hpf_hz, lpf_hz=pr.lpf_hz, eq=list(pr.eq),
                 corrective_eq=corrective_eq(st, pr), gate_thr_db=gate_thr,
@@ -320,15 +346,12 @@ class Strip:
 
 # ------------------------------------------------------------------ render
 
-def _role_count(project: Project) -> dict[str, int]:
-    c: dict[str, int] = {}
-    for t in project.tracks:
-        c[t.role] = c.get(t.role, 0) + 1
-    return c
-
-
 def _subtype(fmt: str) -> tuple[str, str]:
     return {"wav24": ("WAV", "PCM_24"), "wav16": ("WAV", "PCM_16"), "flac": ("FLAC", "PCM_24")}[fmt]
+
+
+PREROLL_S = 1.0  # warm-up before a mid-show start so filters/dynamics/reverb are not cold
+MAX_EXTRA_GAIN_DB = 6.0  # master gain may exceed the first estimate by at most this much
 
 
 def render(project: Project, settings: MixSettings, out_path: str | Path,
@@ -344,13 +367,17 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     if total <= 0:
         raise RuntimeError("렌더 구간이 비어 있습니다.")
     prog = progress or (lambda f, m: None)
-    counts = _role_count(project)
+    pre = min(start, int(fs * PREROLL_S))
 
     # ---- pass 2: processed loudness per strip
     strips = {t.key: Strip(plans[t.key], fs) for t in active}
     meters = {t.key: dsp.LoudnessMeter(fs) for t in active}
     done = 0
-    with MultiReader(project.streams, start) as rd:
+    with MultiReader(project.streams, start - pre) as rd:
+        if pre:
+            blocks = rd.read(pre)
+            for t in active:
+                strips[t.key](blocks[t.stream][:, t.channel])
         while done < total:
             _check(cancel)
             n = min(BLOCK, total - done)
@@ -359,11 +386,20 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                 meters[t.key].add(strips[t.key](blocks[t.stream][:, t.channel]))
             done += n
             prog(0.4 * done / total, f"채널 처리/레벨 측정 {done / fs:,.0f}/{total / fs:,.0f}초")
+    # tracks silent in this range neither share their role's level nor take a pan slot
+    groups: dict[str, list[Track]] = {}
+    for t in active:
+        plans[t.key].processed_lufs = meters[t.key].integrated()
+        if np.isfinite(plans[t.key].processed_lufs):
+            groups.setdefault(t.role, []).append(t)
+    for role, ts in groups.items():
+        for k, pan in _auto_pans(ts, ROLES[role]).items():
+            plans[k].pan = pan
     for t in active:
         p = plans[t.key]
         pr = ROLES[t.role]
-        p.processed_lufs = meters[t.key].integrated()
-        share = 10 * math.log10(counts[t.role]) * pr.share_factor if counts[t.role] > 1 else 0.0
+        n_role = len(groups.get(t.role, []))
+        share = 10 * math.log10(n_role) * pr.share_factor if n_role > 1 else 0.0
         if np.isfinite(p.processed_lufs):
             p.fader_db = ANCHOR_LUFS + pr.target_lu - share - p.processed_lufs + t.gain_db
         else:
@@ -377,7 +413,9 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     verb_gain = float(dsp.db_to_lin(settings.reverb_db))
     tmpdir = Path(tempfile.mkdtemp(prefix="x32automix_"))
     tmp = tmpdir / "premaster.wav"
-    stem_files = {}
+    glued = tmpdir / "premaster_glued.wav"
+    stem_files: dict[str, sf.SoundFile] = {}
+    stem_paths: list[Path] = []
     stem_dir = None
     if settings.export_stems:
         stem_dir = out_path.with_suffix("").parent / (out_path.stem + "_stems")
@@ -385,70 +423,104 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     mix_meter = dsp.LoudnessMeter(fs, 2)
     st_len = int(fs * 0.05)
     mix_levels = []
-    try:
+    mix_rem = np.zeros(0)
+    number = {t.key: i + 1 for i, t in enumerate(project.tracks)}
+
+    def mix_block(blocks, write_stems: bool) -> np.ndarray:
+        n = len(blocks[0])
+        mix = np.zeros((n, 2))
+        send = np.zeros(n)
         for t in active:
-            if stem_dir is not None:
-                safe = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in t.name).strip() or t.key
-                stem_files[t.key] = sf.SoundFile(str(stem_dir / f"{t.channel + 1:02d}_{safe}.wav"), "w",
-                                                 fs, 1, "PCM_24")
-        with sf.SoundFile(str(tmp), "w", fs, 2, "FLOAT") as tf, MultiReader(project.streams, start) as rd:
-            done = 0
-            while done < total:
-                _check(cancel)
-                n = min(BLOCK, total - done)
-                blocks = rd.read(n)
-                mix = np.zeros((n, 2))
-                send = np.zeros(n)
-                for t in active:
-                    p = plans[t.key]
-                    if not np.isfinite(p.fader_db):
-                        continue
-                    y = strips[t.key](blocks[t.stream][:, t.channel]) * dsp.db_to_lin(p.fader_db)
-                    if t.key in stem_files:
-                        stem_files[t.key].write(np.clip(y, -1, 1))
-                    gl, gr = dsp.pan_gains(p.pan)
-                    mix[:, 0] += y * gl
-                    mix[:, 1] += y * gr
-                    if verb is not None and p.reverb_send_db is not None:
-                        send += y * dsp.db_to_lin(p.reverb_send_db)
-                if verb is not None:
-                    mix += verb(send) * verb_gain
-                tf.write(mix.astype(np.float32))
-                mix_meter.add(mix)
-                m = n // st_len
-                if m:
-                    ms = np.mean(np.max(mix[: m * st_len] ** 2, axis=1).reshape(m, st_len), axis=1)
-                    mix_levels.append(10 * np.log10(np.maximum(ms, 1e-12)) + 3.01)
-                done += n
-                prog(0.4 + 0.4 * done / total, f"믹스 합산 {done / fs:,.0f}/{total / fs:,.0f}초")
-        for f in stem_files.values():
-            f.close()
+            p = plans[t.key]
+            if not np.isfinite(p.fader_db):
+                continue
+            y = strips[t.key](blocks[t.stream][:, t.channel]) * dsp.db_to_lin(p.fader_db)
+            if write_stems and t.key in stem_files:
+                stem_files[t.key].write(y.astype(np.float32))
+            gl, gr = dsp.pan_gains(p.pan)
+            mix[:, 0] += y * gl
+            mix[:, 1] += y * gr
+            if verb is not None and p.reverb_send_db is not None:
+                send += y * dsp.db_to_lin(p.reverb_send_db)
+        if verb is not None:
+            mix += verb(send) * verb_gain
+        return mix
+
+    peak = tp_peak = 0.0
+    final_lufs = None
+    warnings: list[str] = []
+    try:
+        try:
+            for t in active:
+                if stem_dir is not None:
+                    safe = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in t.name).strip() or "track"
+                    sp = stem_dir / f"{number[t.key]:02d}_{safe}.wav"
+                    stem_paths.append(sp)
+                    # float WAV: stems keep peaks above 0 dBFS instead of clipping
+                    stem_files[t.key] = sf.SoundFile(str(sp), "w", fs, 1, "FLOAT")
+            with sf.SoundFile(str(tmp), "w", fs, 2, "FLOAT") as tf, \
+                    MultiReader(project.streams, start - pre) as rd:
+                if pre:
+                    mix_block(rd.read(pre), False)
+                done = 0
+                while done < total:
+                    _check(cancel)
+                    n = min(BLOCK, total - done)
+                    mix = mix_block(rd.read(n), True)
+                    tf.write(mix.astype(np.float32))
+                    mix_meter.add(mix)
+                    pw = np.concatenate([mix_rem, np.max(mix ** 2, axis=1)])
+                    m = len(pw) // st_len
+                    if m:
+                        ms = pw[: m * st_len].reshape(m, st_len).mean(axis=1)
+                        mix_levels.append(10 * np.log10(np.maximum(ms, 1e-12)) + 3.01)
+                    mix_rem = pw[m * st_len:]
+                    done += n
+                    prog(0.4 + 0.4 * done / total, f"믹스 합산 {done / fs:,.0f}/{total / fs:,.0f}초")
+        finally:
+            for f in stem_files.values():
+                f.close()
         pre_lufs = mix_meter.integrated()
         lv = np.concatenate(mix_levels) if mix_levels else np.array([-60.0])
         glue_thr = float(np.percentile(lv[lv > np.max(lv) - 40], 90)) - 4 if len(lv) else -20
 
+        # ---- glue compressor once (it runs before the gain, so its output never changes)
+        src = tmp
+        if settings.glue:
+            glue = dsp.Compressor(fs, glue_thr, 2.0, 30, 250, knee_db=6)
+            with sf.SoundFile(str(tmp)) as tf, sf.SoundFile(str(glued), "w", fs, 2, "FLOAT") as gf:
+                pos = 0
+                while True:
+                    _check(cancel)
+                    x = tf.read(BLOCK, dtype="float64", always_2d=True)
+                    if not len(x):
+                        break
+                    gf.write(glue(x).astype(np.float32))
+                    pos += len(x)
+                    prog(0.8 + 0.05 * pos / total, "버스 컴프")
+            tmp.unlink(missing_ok=True)
+            src = glued
+
         # ---- pass 4: master (two measuring iterations, then the real write)
-        gain_db = settings.target_lufs - pre_lufs if np.isfinite(pre_lufs) else 0.0
+        gain0 = settings.target_lufs - pre_lufs if np.isfinite(pre_lufs) else 0.0
+        gain_db = gain0
         fmt, sub = _subtype(settings.fmt)
-        final_lufs = None
         for it in range(3):
             write = it == 2
             meter = dsp.LoudnessMeter(fs, 2)
-            glue = dsp.Compressor(fs, glue_thr, 2.0, 30, 250, knee_db=6) if settings.glue else None
             lim = dsp.LookaheadLimiter(fs, settings.ceiling_db)
+            tpm = dsp.TruePeak(2) if write else None
             g = float(dsp.db_to_lin(gain_db))
             skip = lim.delay
             outf = sf.SoundFile(str(out_path), "w", fs, 2, sub, format=fmt) if write else None
-            peak = 0.0
+            peak = tp_peak = 0.0
             try:
-                with sf.SoundFile(str(tmp)) as tf:
+                with sf.SoundFile(str(src)) as tf:
                     pos = 0
                     while True:
                         _check(cancel)
                         x = tf.read(BLOCK, dtype="float64", always_2d=True)
                         last = len(x) < BLOCK
-                        if glue is not None and len(x):
-                            x = glue(x)
                         y = lim(x * g) if len(x) else np.zeros((0, 2))
                         if last:
                             y = np.concatenate([y, lim.flush()])
@@ -462,26 +534,45 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                         meter.add(y)
                         if len(y):
                             peak = max(peak, float(np.max(np.abs(y))))
+                        if tpm is not None:
+                            tp_peak = max(tp_peak, float(np.max(tpm(y)[1], initial=0.0)))
                         if outf is not None:
                             outf.write(y)
                         if last:
                             break
-                        prog(0.8 + 0.2 * (it + pos / total) / 3, "마스터링 (라우드니스/리미터)")
+                        prog(0.85 + 0.15 * (it + pos / total) / 3, "마스터링 (라우드니스/리미터)")
             finally:
                 if outf is not None:
                     outf.close()
+            if tpm is not None:
+                tp_peak = max(tp_peak, float(np.max(tpm.flush(), initial=0.0)))
             final_lufs = meter.integrated()
             if not write and np.isfinite(final_lufs):
-                gain_db += settings.target_lufs - final_lufs
+                gain_db = min(gain_db + settings.target_lufs - final_lufs, gain0 + MAX_EXTRA_GAIN_DB)
+        if np.isfinite(final_lufs) and final_lufs < settings.target_lufs - 1.0:
+            warnings.append(f"목표 음량({settings.target_lufs} LUFS)에 못 미쳤습니다({final_lufs:.1f} LUFS). "
+                            "피크가 큰 소스라 리미터를 더 세게 걸지 않도록 마스터 게인을 제한했습니다.")
+    except BaseException:
+        # cancelled or failed: leave no half-written results behind
+        for p in [out_path, *stem_paths]:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
     finally:
+        for p in (tmp, glued):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
-            tmp.unlink(missing_ok=True)
             os.rmdir(tmpdir)
         except OSError:
             pass
 
     report = build_report(project, plans, settings, out_path, final_lufs, float(dsp.lin_to_db(peak)),
-                          gain_db, glue_thr, stem_dir)
+                          gain_db, glue_thr, stem_dir, float(dsp.lin_to_db(tp_peak)), warnings)
     out_path.with_suffix(".report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2),
                                                     encoding="utf-8")
     out_path.with_suffix(".report.txt").write_text(report_text(report), encoding="utf-8")
@@ -495,7 +586,8 @@ def _r(x, nd=1):
     return None if x is None or not np.isfinite(x) else round(float(x), nd)
 
 
-def build_report(project, plans, settings, out_path, final_lufs, peak_db, gain_db, glue_thr, stem_dir):
+def build_report(project, plans, settings, out_path, final_lufs, peak_db, gain_db, glue_thr, stem_dir,
+                 true_peak_db=None, warnings=()):
     tracks = []
     for t in project.tracks:
         p = plans.get(t.key)
@@ -518,7 +610,8 @@ def build_report(project, plans, settings, out_path, final_lufs, peak_db, gain_d
         "output": str(out_path), "samplerate": project.fs,
         "start_s": settings.start_s, "duration_s": settings.duration_s,
         "target_lufs": settings.target_lufs, "result_lufs": _r(final_lufs),
-        "result_peak_db": _r(peak_db, 2), "master_gain_db": _r(gain_db),
+        "result_peak_db": _r(peak_db, 2), "result_true_peak_dbtp": _r(true_peak_db, 2),
+        "master_gain_db": _r(gain_db), "warnings": list(warnings),
         "glue_threshold_db": _r(glue_thr) if settings.glue else None,
         "stems_folder": str(stem_dir) if stem_dir else None,
         "tracks": tracks,
@@ -528,8 +621,10 @@ def build_report(project, plans, settings, out_path, final_lufs, peak_db, gain_d
 def report_text(r: dict) -> str:
     L = ["X32 AutoMix 결과 리포트", "=" * 40,
          f"출력 파일: {r['output']}",
-         f"목표 라우드니스: {r['target_lufs']} LUFS / 결과: {r['result_lufs']} LUFS, 피크 {r['result_peak_db']} dBFS",
-         "", "아래 값은 X32 채널 설정의 참고값입니다(파일 레벨 기준 dBFS).", ""]
+         f"목표 라우드니스: {r['target_lufs']} LUFS / 결과: {r['result_lufs']} LUFS, 피크 {r['result_peak_db']} dBFS"
+         f", 트루피크 {r.get('result_true_peak_dbtp')} dBTP"]
+    L += [f"주의: {w}" for w in r.get("warnings", [])]
+    L += ["", "아래 값은 X32 채널 설정의 참고값입니다(파일 레벨 기준 dBFS).", ""]
     for t in r["tracks"]:
         L.append(f"[{t['name']}] 역할: {t['role_label']}  입력 피크 {t['input_peak_db']} dBFS, {t['input_lufs']} LUFS")
         if "fader_db" not in t:

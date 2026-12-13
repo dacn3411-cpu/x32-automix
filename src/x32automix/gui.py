@@ -7,6 +7,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -39,6 +40,9 @@ def _parse_pan(s: str):
         return 0.0
     if s[0] in "LR":
         v = float(s[1:] or 100) / 100
+        if v < 0:
+            raise ValueError(s)
+        v = min(v, 1.0)
         return -v if s[0] == "L" else v
     v = float(s)
     return max(-1.0, min(1.0, v / 100 if abs(v) > 1 else v))
@@ -65,22 +69,31 @@ class App(ttk.Frame):
         self.cancel = threading.Event()
         self.worker: threading.Thread | None = None
         self.last_output: Path | None = None
+        self._last_progress = 0.0
         root.title(f"X32 AutoMix {__version__}")
         root.geometry("1040x720")
         root.minsize(860, 560)
         self.pack(fill="both", expand=True)
         self._build()
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
 
     # ------------------------------------------------------------------ layout
     def _build(self):
         bar = ttk.Frame(self)
         bar.pack(fill="x")
-        ttk.Button(bar, text="X-Live 세션 폴더 열기", command=self.open_folder).pack(side="left")
-        ttk.Button(bar, text="오디오 파일 열기", command=self.open_files).pack(side="left", padx=4)
+        self.action_buttons: list[ttk.Button] = []  # disabled while a job runs
+
+        def action(parent, text, cmd):
+            b = ttk.Button(parent, text=text, command=cmd)
+            self.action_buttons.append(b)
+            return b
+
+        action(bar, "X-Live 세션 폴더 열기", self.open_folder).pack(side="left")
+        action(bar, "오디오 파일 열기", self.open_files).pack(side="left", padx=4)
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=6)
-        ttk.Button(bar, text="역할 템플릿 불러오기", command=self.load_template).pack(side="left")
-        ttk.Button(bar, text="역할 템플릿 저장", command=self.save_template).pack(side="left", padx=4)
+        action(bar, "역할 템플릿 불러오기", self.load_template).pack(side="left")
+        action(bar, "역할 템플릿 저장", self.save_template).pack(side="left", padx=4)
         self.info = ttk.Label(self, text="녹음 폴더(X-Live 세션: 00000001.WAV…) 또는 트랙별 WAV 파일을 여세요.")
         self.info.pack(fill="x", pady=(6, 4))
 
@@ -105,7 +118,7 @@ class App(ttk.Frame):
         ttk.Label(bulk, text="선택한 트랙들의 역할:").pack(side="left")
         self.bulk_role = ttk.Combobox(bulk, values=ROLE_LABELS, state="readonly", width=18)
         self.bulk_role.pack(side="left", padx=4)
-        ttk.Button(bulk, text="적용", command=self._apply_bulk).pack(side="left")
+        action(bulk, "적용", self._apply_bulk).pack(side="left")
         ttk.Label(bulk, text="  (셀을 더블클릭하면 이름/역할/트림/팬을 바꿀 수 있습니다. 팬: 자동, C, L30, R70)",
                   foreground="#666").pack(side="left")
 
@@ -137,9 +150,9 @@ class App(ttk.Frame):
 
         run = ttk.Frame(self)
         run.pack(fill="x", pady=4)
-        self.btn_preview = ttk.Button(run, text="미리듣기 30초 렌더", command=lambda: self.start_render(True))
+        self.btn_preview = action(run, "미리듣기 30초 렌더", lambda: self.start_render(True))
         self.btn_preview.pack(side="left")
-        self.btn_render = ttk.Button(run, text="믹스 렌더", command=lambda: self.start_render(False))
+        self.btn_render = action(run, "믹스 렌더", lambda: self.start_render(False))
         self.btn_render.pack(side="left", padx=4)
         self.btn_cancel = ttk.Button(run, text="취소", command=self.cancel.set, state="disabled")
         self.btn_cancel.pack(side="left")
@@ -159,18 +172,19 @@ class App(ttk.Frame):
 
     def open_files(self):
         fs = filedialog.askopenfilenames(title="오디오 파일 선택",
-                                         filetypes=[("Audio", "*.wav *.WAV *.flac *.aif *.aiff *.w64"), ("All", "*.*")])
+                                         filetypes=[("Audio", "*.wav *.WAV *.flac *.FLAC *.aif *.AIF *.aiff *.AIFF "
+                                                               "*.w64 *.W64 *.rf64 *.RF64"), ("All", "*.*")])
         if fs:
             self._load(list(fs))
 
     def _load(self, paths):
         if self._busy():
             return
-        try:
-            streams = discover(paths)
-        except SourceError as e:
-            messagebox.showerror("열기 실패", str(e))
-            return
+        self.status.config(text="여는 중…")
+        # slow SD cards / network folders: scan in the worker, not on the UI thread
+        self._run(lambda: self.q.put(("loaded", discover(paths))))
+
+    def _loaded(self, streams):
         self.project = Project(streams)
         p = self.project
         self.info.config(text=f"{', '.join(s.label for s in streams)}  |  {len(p.tracks)}트랙, "
@@ -200,13 +214,17 @@ class App(ttk.Frame):
             return
         row = self.tree.identify_row(ev.y)
         col = self.tree.identify_column(ev.x)
-        if not row:
+        if not row or not col or col == "#0":
             return
-        cname = COLS[int(col[1:]) - 1]
-        if cname not in ("name", "role", "trim", "pan"):
+        ci = int(col[1:]) - 1
+        if not 0 <= ci < len(COLS) or COLS[ci] not in ("name", "role", "trim", "pan"):
             return
+        cname = COLS[ci]
         t = self.project.tracks[int(row)]
-        x, y, w, h = self.tree.bbox(row, col)
+        box = self.tree.bbox(row, col)
+        if not box:  # cell scrolled out of view
+            return
+        x, y, w, h = box
         if cname == "role":
             w_ = ttk.Combobox(self.tree, values=ROLE_LABELS, state="readonly")
             w_.set(ROLES[t.role].label)
@@ -217,7 +235,13 @@ class App(ttk.Frame):
         w_.place(x=x, y=y, width=w, height=h)
         w_.focus_set()
 
+        done = [False]
+
         def commit(_=None):
+            # Return/ComboboxSelected destroy the widget, which fires FocusOut once more
+            if done[0] or not w_.winfo_exists():
+                return
+            done[0] = True
             v = w_.get()
             try:
                 if cname == "name":
@@ -236,12 +260,16 @@ class App(ttk.Frame):
 
         w_.bind("<Return>", commit)
         w_.bind("<FocusOut>", commit)
-        w_.bind("<Escape>", lambda _: w_.destroy())
+        def cancel_edit(_=None):
+            done[0] = True
+            w_.destroy()
+
+        w_.bind("<Escape>", cancel_edit)
         if cname == "role":
             w_.bind("<<ComboboxSelected>>", commit)
 
     def _apply_bulk(self):
-        if not self.project or not self.bulk_role.get():
+        if not self.project or not self.bulk_role.get() or self._busy():
             return
         for iid in self.tree.selection():
             self.project.tracks[int(iid)].role = LABEL_TO_KEY[self.bulk_role.get()]
@@ -249,7 +277,7 @@ class App(ttk.Frame):
 
     # ------------------------------------------------------------------ templates
     def save_template(self):
-        if not self.project:
+        if not self.project or self._busy():
             return
         f = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("역할 템플릿", "*.json")],
                                          initialfile="x32_roles.json")
@@ -257,6 +285,8 @@ class App(ttk.Frame):
             Path(f).write_text(json.dumps(self.project.to_template(), ensure_ascii=False, indent=2), encoding="utf-8")
 
     def load_template(self):
+        if self._busy():
+            return
         if not self.project:
             messagebox.showinfo("안내", "먼저 녹음을 여세요.")
             return
@@ -275,11 +305,15 @@ class App(ttk.Frame):
         try:
             start = float(self.start_s.get() or 0)
             dur = 30.0 if preview else (float(self.dur_s.get()) if self.dur_s.get().strip() else None)
-        except ValueError:
-            messagebox.showerror("입력 오류", "구간 시작/길이는 숫자(초)로 입력하세요.")
+            reverb_db = float(self.reverb_db.get())
+        except (ValueError, tk.TclError):
+            messagebox.showerror("입력 오류", "구간 시작/길이와 리버브 양은 숫자로 입력하세요.")
+            return None
+        if start < 0 or (dur is not None and dur <= 0):
+            messagebox.showerror("입력 오류", "구간 시작은 0 이상, 길이는 0보다 커야 합니다.")
             return None
         return MixSettings(target_lufs=TARGETS[self.target.get()], reverb=self.reverb.get(),
-                           reverb_db=float(self.reverb_db.get()), glue=self.glue.get(), start_s=start,
+                           reverb_db=reverb_db, glue=self.glue.get(), start_s=start,
                            duration_s=dur, fmt=FORMATS[self.fmt.get()],
                            export_stems=self.stems.get() and not preview)
 
@@ -318,30 +352,57 @@ class App(ttk.Frame):
                 fn()
             except Cancelled:
                 self.q.put(("cancelled", None))
+            except SourceError as e:
+                self.q.put(("error", str(e)))
             except Exception as e:  # noqa: BLE001
                 self.q.put(("error", f"{type(e).__name__}: {e}"))
 
-        for b in (self.btn_preview, self.btn_render):
+        for b in self.action_buttons:
             b.config(state="disabled")
         self.btn_cancel.config(state="normal")
         self.worker = threading.Thread(target=wrap, daemon=True)
         self.worker.start()
 
     def _progress(self, frac, msg):
-        self.q.put(("progress", (frac, msg)))
+        now = time.monotonic()
+        if now - self._last_progress >= 0.1 or frac >= 1.0:  # throttle: the UI only redraws every 100 ms
+            self._last_progress = now
+            self.q.put(("progress", (frac, msg)))
+
+    def _on_close(self):
+        if not self._busy():
+            self.root.destroy()
+            return
+        if not messagebox.askyesno("종료", "작업 중입니다. 취소하고 종료할까요?"):
+            return
+        self.cancel.set()
+        self.status.config(text="취소하고 정리하는 중…")
+        self._close_when_idle()
+
+    def _close_when_idle(self):
+        # wait for the worker's cleanup (temp premaster, open files) before exiting
+        if self._busy():
+            self.after(100, self._close_when_idle)
+        else:
+            self.root.destroy()
 
     def _poll(self):
+        progress = None
         try:
-            while True:
+            for _ in range(500):
                 kind, data = self.q.get_nowait()
                 if kind == "progress":
-                    self.prog["value"] = data[0]
-                    self.status.config(text=data[1])
+                    progress = data
                     continue
-                for b in (self.btn_preview, self.btn_render):
+                progress = None  # the finish message below sets the status text
+                if self.worker is not None:
+                    self.worker.join(timeout=2)
+                for b in self.action_buttons:
                     b.config(state="normal")
                 self.btn_cancel.config(state="disabled")
-                if kind == "analyzed":
+                if kind == "loaded":
+                    self._loaded(data)
+                elif kind == "analyzed":
                     self._refresh()
                     unused = sum(t.role == "unused" for t in self.project.tracks)
                     self.status.config(text=f"분석 완료. 신호가 거의 없는 {unused}개 채널은 '사용 안 함'으로 표시했습니다. "
@@ -361,6 +422,9 @@ class App(ttk.Frame):
                     messagebox.showerror("오류", data)
         except queue.Empty:
             pass
+        if progress is not None:
+            self.prog["value"] = progress[0]
+            self.status.config(text=progress[1])
         self.after(100, self._poll)
 
 
