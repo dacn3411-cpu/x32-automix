@@ -32,10 +32,13 @@ VOCAL_ROLES = {"lead_vocal", "backing_vocal", "speech"}
 # clean line-level / electronic sources that can serve as a bleed reference
 REF_ROLES = ("drums", "bass", "keys", "synth", "strings")
 # roles where two mics on one source are common and must line up
-ALIGN_ROLES = {"kick", "snare", "tom", "bass", "acoustic_guitar", "electric_guitar"}
-DRUM_ROLES = {"kick", "snare", "hihat", "tom", "overhead", "drums", "room"}
+ALIGN_ROLES = {"kick", "kick_out", "snare", "snare_bottom", "tom", "bass", "acoustic_guitar", "electric_guitar"}
+# different roles that are two mics on one source: they are aligned (and polarity-checked) together
+ALIGN_GROUP = {"kick_out": "kick", "snare_bottom": "snare"}
+DRUM_ROLES = {"kick", "kick_out", "snare", "snare_bottom", "hihat", "tom", "cymbal", "overhead", "drums", "room"}
 # with electronic drums every drum channel is a clean line-level source
-EDRUM_REF_ROLES = ("drums", "kick", "snare", "hihat", "tom", "overhead", "percussion")
+EDRUM_REF_ROLES = ("drums", "kick", "kick_out", "snare", "snare_bottom", "hihat", "tom", "cymbal", "overhead",
+                   "percussion")
 MAX_LAG_MS = 5.0
 BLEED_NFFT = 4096
 BLEED_MIN_DB = -35.0  # remove a source only if its bleed is at least this loud vs the mic signal
@@ -299,7 +302,7 @@ def refine(project: "Project", plans: dict[str, "StripPlan"], edrum: bool = Fals
     groups: dict[str, list[str]] = {}
     for k, t in tracks.items():
         if t.role in ALIGN_ROLES and k in fixable and not (edrum and t.role in DRUM_ROLES):
-            groups.setdefault(t.role, []).append(k)
+            groups.setdefault(ALIGN_GROUP.get(t.role, t.role), []).append(k)
     groups = {r: ks for r, ks in groups.items() if len(ks) > 1}
     targets = [k for k in fixable if tracks[k].role in VOCAL_ROLES]
     ref_units = {r: [k for k, t in tracks.items() if t.role == r] for r in REF_ROLES}
