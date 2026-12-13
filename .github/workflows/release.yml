@@ -48,6 +48,10 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    # GitHub's hosted macOS (arm64) runners are often out of capacity; a missing DMG must not
+    # block the Windows release, so this job may fail without failing the run.
+    continue-on-error: true
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -69,7 +73,7 @@ jobs:
           path: dist/*.dmg
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.windows.result == 'success' }}
     needs: [windows, macos]
     runs-on: ubuntu-latest
     steps:
@@ -80,3 +84,4 @@ jobs:
         with:
           files: out/**/*
           generate_release_notes: true
+          fail_on_unmatched_files: false

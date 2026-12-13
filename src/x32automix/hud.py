@@ -6,53 +6,29 @@ per-channel levels and the spectrum of the blocks the engine is writing.
 from __future__ import annotations
 
 import math
-import re
 import time
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QRadialGradient
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import QPushButton, QWidget
 
 from .roles import ROLES
 
-CYAN = QColor(0, 229, 255)
-CYAN_DIM = QColor(0, 150, 180)
-AMBER = QColor(255, 176, 32)
-RED = QColor(255, 70, 85)
-TEXT = QColor(190, 235, 245)
-BG = QColor(3, 9, 16, 240)
+# glass palette (see theme.py): violet/blue glow, neon green -> orange -> pink meters
+CYAN = QColor(196, 181, 253)  # main accent (light violet); name kept for the drawing code
+CYAN_DIM = QColor(129, 140, 248)
+AMBER = QColor(255, 159, 28)
+RED = QColor(255, 77, 109)
+GREEN = QColor(61, 255, 143)
+PINK = QColor(244, 114, 182)
+TEXT = QColor(237, 233, 254)
 
 STAGES = ["CHANNEL STRIPS", "AUTO BALANCE", "MIX BUS + VERB", "BUS GLUE", "MASTER / LIMIT", "EXPORT"]
 N_BANDS = 48
 _EDGES = np.geomspace(40, 16000, N_BANDS + 1)
 _FFT_N = 4096
 _WIN = np.hanning(_FFT_N)
-
-
-# ------------------------------------------------------------------ theme
-
-_ACCENTS = {"2680EB": "00C8E8", "1473E6": "00A9C9", "0D66D0": "0090AD", "264366": "0B3F4F"}
-
-
-def futurize_qss(qss: str) -> str:
-    """Recolor the neutral grey/blue stylesheet into a dark navy + cyan HUD palette."""
-
-    def sub(m: re.Match) -> str:
-        h = m.group(1).upper()
-        if h in _ACCENTS:
-            return "#" + _ACCENTS[h]
-        r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
-        if max(r, g, b) - min(r, g, b) > 8:
-            return m.group(0)  # status colors (red/amber/green) stay
-        v = r
-        if v < 0x70:
-            r, g, b = int(v * 0.42), int(v * 0.72 + 2), int(v * 0.95 + 6)
-        elif v < 0xFF:
-            r, g, b = int(v * 0.84), int(v * 0.97), v
-        return f"#{r:02X}{g:02X}{b:02X}"
-
-    return re.sub(r"#([0-9A-Fa-f]{6})\b", sub, qss)
 
 
 # ------------------------------------------------------------------ data helpers (worker thread)
@@ -117,9 +93,9 @@ class MixHud(QWidget):
         self.btn = QPushButton("■  ABORT", self)
         self.btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn.setStyleSheet(
-            "QPushButton{background:rgba(255,70,85,30);color:#FF4655;border:1px solid #FF4655;"
-            "font:bold 11px Consolas;padding:6px 16px;letter-spacing:2px}"
-            "QPushButton:hover{background:rgba(255,70,85,80)}"
+            "QPushButton{background:rgba(255,77,109,40);color:#FFD0DA;border:1px solid rgba(255,77,109,160);"
+            "border-radius:12px;font:bold 11px 'Segoe UI';padding:7px 18px}"
+            "QPushButton:hover{background:rgba(255,77,109,90)}"
         )
         self.btn.clicked.connect(self.abort.emit)
         self.timer = QTimer(self)
@@ -233,22 +209,25 @@ class MixHud(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
         t = time.monotonic() - self.t0
-        p.fillRect(self.rect(), BG)
-
-        # grid + scan line
-        p.setPen(QPen(QColor(0, 229, 255, 14), 1))
-        for x in range(0, w, 32):
-            p.drawLine(x, 0, x, h)
-        for y in range(0, h, 32):
-            p.drawLine(0, y, w, y)
-        sy = int((t * 140) % (h + 80)) - 40
-        g = QColor(0, 229, 255, 22)
-        p.fillRect(0, sy, w, 2, g)
+        bg = QLinearGradient(0, 0, w, h)
+        for stop, col in ((0.0, QColor(26, 18, 64, 248)), (0.4, QColor(59, 28, 110, 248)),
+                          (0.75, QColor(30, 58, 138, 248)), (1.0, QColor(86, 29, 94, 248))):
+            bg.setColorAt(stop, col)
+        p.fillRect(self.rect(), bg)
+        # slow drifting light blobs give the frosted panels something to "blur"
+        for cx, cy, rad, col in ((0.22 + 0.05 * math.sin(t * 0.4), 0.30, 0.45, QColor(244, 114, 182, 70)),
+                                 (0.78, 0.25 + 0.06 * math.cos(t * 0.33), 0.40, QColor(96, 165, 250, 80)),
+                                 (0.55 + 0.06 * math.cos(t * 0.27), 0.85, 0.50, QColor(139, 92, 246, 70))):
+            rg = QRadialGradient(QPointF(w * cx, h * cy), max(w, h) * rad)
+            rg.setColorAt(0, col)
+            rg.setColorAt(1, QColor(0, 0, 0, 0))
+            p.fillRect(self.rect(), rg)
 
         # header
+        p.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(24, 34, "X32 AutoMix  ·  Mix Core")
         p.setFont(self.mono)
-        p.setPen(CYAN)
-        p.drawText(24, 32, "X32 AUTOMIX  //  MIX CORE")
         p.setPen(CYAN_DIM)
         el = int(time.monotonic() - self.t0)
         p.drawText(24, 50, f"T+{el // 60:02d}:{el % 60:02d}   {self.msg}")
@@ -277,7 +256,13 @@ class MixHud(QWidget):
         if rad < 40:
             return
         sq = lambda r: QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r)  # noqa: E731
-        col = AMBER if self.stage == 4 else CYAN
+        col = AMBER if self.stage == 4 else (GREEN if self.done else PINK)
+        disc = QRadialGradient(c, rad)
+        disc.setColorAt(0, QColor(255, 255, 255, 30))
+        disc.setColorAt(1, QColor(255, 255, 255, 8))
+        p.setPen(QPen(QColor(255, 255, 255, 50), 1))
+        p.setBrush(disc)
+        p.drawEllipse(sq(rad + 6))
 
         # core glow
         grad = QRadialGradient(c, rad * 0.55)
@@ -296,7 +281,7 @@ class MixHud(QWidget):
         for i in range(72):
             a = math.radians(i * 5)
             r1 = rad if i % 6 else rad - 10
-            p.setPen(QPen(QColor(0, 229, 255, 150 if i % 6 == 0 else 60), 1.4))
+            p.setPen(QPen(QColor(255, 255, 255, 140 if i % 6 == 0 else 45), 1.4))
             p.drawLine(QPointF(math.cos(a) * r1, math.sin(a) * r1),
                        QPointF(math.cos(a) * (rad - 4), math.sin(a) * (rad - 4)))
         p.restore()
@@ -307,12 +292,12 @@ class MixHud(QWidget):
                 self._glow_arc(p, sq(rad * rr), t * spd + j * 360 / n, span, CYAN_DIM, 2 if k else 3)
 
         # progress arc
-        p.setPen(QPen(QColor(0, 229, 255, 30), 8))
+        p.setPen(QPen(QColor(196, 181, 253, 30), 8))
         p.drawEllipse(sq(rad * 0.79))
         self._glow_arc(p, sq(rad * 0.79), 90, -360 * self.shown, col, 6)
 
         # text
-        p.setPen(col)
+        p.setPen(QColor(255, 255, 255))
         p.setFont(self.big)
         p.drawText(sq(rad * 0.6), Qt.AlignmentFlag.AlignCenter, f"{int(self.shown * 100)}%")
         p.setFont(self.mono)
@@ -327,31 +312,33 @@ class MixHud(QWidget):
         for i, name in enumerate(STAGES):
             box = QRectF(r.x() + i * cw + 2, r.y(), cw - 4, r.height())
             if i < self.stage or self.done:
-                fill, pen, txt = QColor(0, 229, 255, 40), CYAN_DIM, TEXT
+                fill, pen, txt = QColor(196, 181, 253, 40), CYAN_DIM, TEXT
             elif i == self.stage:
                 a = int(90 + 80 * (0.5 + 0.5 * math.sin(time.monotonic() * 6)))
-                fill, pen, txt = QColor(0, 229, 255, a), CYAN, QColor(255, 255, 255)
+                fill, pen, txt = QColor(196, 181, 253, a), CYAN, QColor(255, 255, 255)
             else:
-                fill, pen, txt = QColor(0, 0, 0, 0), QColor(0, 229, 255, 50), QColor(90, 130, 140)
+                fill, pen, txt = QColor(255, 255, 255, 10), QColor(255, 255, 255, 50), QColor(150, 140, 190)
             p.setPen(QPen(pen, 1))
             p.setBrush(fill)
-            p.drawRect(box)
+            p.drawRoundedRect(box, 10, 10)
             p.setPen(txt)
             p.drawText(box, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, name)
         p.setBrush(Qt.BrushStyle.NoBrush)
 
     def _frame(self, p: QPainter, r: QRectF, title: str):
-        p.setPen(QPen(QColor(0, 229, 255, 70), 1))
-        p.drawRect(r)
-        L = 12
-        p.setPen(QPen(CYAN, 2))
-        for (x, y, dx, dy) in ((r.left(), r.top(), 1, 1), (r.right(), r.top(), -1, 1),
-                               (r.left(), r.bottom(), 1, -1), (r.right(), r.bottom(), -1, -1)):
-            p.drawLine(QPointF(x, y), QPointF(x + dx * L, y))
-            p.drawLine(QPointF(x, y), QPointF(x, y + dy * L))
-        p.setFont(QFont("Consolas", 8))
+        """Frosted-glass panel: translucent white fill, light top edge, soft border."""
+        g = QLinearGradient(0, r.top(), 0, r.bottom())
+        g.setColorAt(0, QColor(255, 255, 255, 38))
+        g.setColorAt(1, QColor(255, 255, 255, 12))
+        p.setBrush(g)
+        p.setPen(QPen(QColor(255, 255, 255, 55), 1))
+        p.drawRoundedRect(r, 14, 14)
+        p.setPen(QPen(QColor(255, 255, 255, 110), 1))
+        p.drawLine(QPointF(r.left() + 14, r.top() + 0.5), QPointF(r.right() - 14, r.top() + 0.5))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
         p.setPen(CYAN)
-        p.drawText(QPointF(r.left() + 8, r.top() - 5), title)
+        p.drawText(QPointF(r.left() + 10, r.top() - 6), title)
 
     def _telemetry(self, p: QPainter, r: QRectF):
         self._frame(p, r, "TELEMETRY · 적용 중인 처리")
@@ -368,9 +355,9 @@ class MixHud(QWidget):
             if line.startswith("▶"):
                 p.setPen(AMBER)
             elif "COMPLETE" in line:
-                p.setPen(QColor(80, 255, 160))
+                p.setPen(GREEN)
             else:
-                p.setPen(TEXT if last else QColor(120, 190, 205))
+                p.setPen(TEXT if last else QColor(183, 174, 219))
             p.drawText(QPointF(r.left() + 10, r.top() + 18 + i * lh), line)
         p.restore()
 
@@ -385,10 +372,10 @@ class MixHud(QWidget):
             f = max(0.0, min(1.0, (v + 60) / 60))
             x = r.left() + 8 + i * bw
             bh = (r.height() - 26) * f
-            col = RED if v > -3 else AMBER if v > -12 else CYAN
+            col = RED if v > -3 else AMBER if v > -12 else GREEN
+            p.fillRect(QRectF(x + 1, r.top() + 6, bw - 3, r.height() - 24), QColor(255, 255, 255, 16))
             p.fillRect(QRectF(x + 1, r.bottom() - 18 - bh, bw - 3, bh), col)
-            p.fillRect(QRectF(x + 1, r.top() + 6, bw - 3, r.height() - 24), QColor(0, 229, 255, 12))
-            p.setPen(QColor(110, 170, 185))
+            p.setPen(QColor(183, 174, 219))
             p.setFont(QFont("Consolas", 7))
             p.drawText(QRectF(x, r.bottom() - 15, bw, 12), Qt.AlignmentFlag.AlignCenter, f"{i + 1}")
 
@@ -405,7 +392,7 @@ class MixHud(QWidget):
             y = r.bottom() - 6
             while y > r.bottom() - 6 - hh:
                 frac = (r.bottom() - y) / r.height()
-                c = QColor(0, 229, 255) if frac < 0.6 else AMBER if frac < 0.85 else RED
+                c = GREEN if frac < 0.55 else AMBER if frac < 0.8 else PINK
                 p.fillRect(QRectF(x + 1, y - seg + 1, bw - 3, seg - 2), c)
                 y -= seg
             p.fillRect(QRectF(x + 1, r.bottom() - 6 - (r.height() - 14) * cap - 2, bw - 3, 2), QColor(255, 255, 255, 200))

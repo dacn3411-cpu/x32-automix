@@ -168,6 +168,7 @@ def export_section(
             else {"subtype": "PCM_24"}
         )
         nf = int(fade_s * fs)
+        Path(out).parent.mkdir(parents=True, exist_ok=True)  # e.g. a Desktop folder that does not exist yet
         f.seek(a)
         with sf.SoundFile(str(out), "w", fs, f.channels, **kw) as o:
             pos = a
@@ -593,16 +594,16 @@ def _build_qt_app():
             rect = option.rect.adjusted(6, option.rect.height() - 7, -6, -3)
             # Background track
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#161616"))
+            painter.setBrush(QColor(255, 255, 255, 22))
             painter.drawRect(rect)
             # Fill ratio (-60 dBFS .. 0 dBFS)
             frac = max(0.0, min(1.0, (val + 60.0) / 60.0))
             fill_w = max(2.0, rect.width() * frac)
             fill_rect = QRectF(rect.left(), rect.top(), fill_w, rect.height())
             grad = QLinearGradient(rect.left(), 0, rect.right(), 0)
-            grad.setColorAt(0.0, QColor("#2E9E5B"))
-            grad.setColorAt(0.76, QColor("#D4A72C"))
-            grad.setColorAt(0.95, QColor("#D64545"))
+            grad.setColorAt(0.0, QColor("#3DFF8F"))
+            grad.setColorAt(0.76, QColor("#FF9F1C"))
+            grad.setColorAt(0.95, QColor("#FF4D6D"))
             painter.setBrush(grad)
             painter.drawRect(fill_rect)
             painter.restore()
@@ -650,7 +651,7 @@ def _build_qt_app():
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             w, h = self.width(), self.height()
-            p.fillRect(0, 0, w, h, QColor("#171717"))
+            p.fillRect(0, 0, w, h, QColor(14, 10, 38, 110))
 
             n = self.n_channels
             pad_x = 10
@@ -684,7 +685,7 @@ def _build_qt_app():
 
                 # Meter background
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor("#242424"))
+                p.setBrush(QColor(255, 255, 255, 20))
                 p.drawRect(QRectF(bx, top_y, bar_w, bar_h))
 
                 # Meter fill (-60 .. 0 dBFS)
@@ -694,24 +695,24 @@ def _build_qt_app():
                     fy = bottom_y - fh
                     grad = QLinearGradient(0, bottom_y, 0, top_y)
                     if self.osc_connected and not is_on:
-                        grad.setColorAt(0.0, QColor("#454545"))
-                        grad.setColorAt(1.0, QColor("#5A5A5A"))
+                        grad.setColorAt(0.0, QColor("#4B4470"))
+                        grad.setColorAt(1.0, QColor("#5E5690"))
                     else:
-                        grad.setColorAt(0.0, QColor("#2E9E5B"))
-                        grad.setColorAt(0.76, QColor("#D4A72C"))
-                        grad.setColorAt(0.95, QColor("#D64545"))
+                        grad.setColorAt(0.0, QColor("#3DFF8F"))
+                        grad.setColorAt(0.76, QColor("#FF9F1C"))
+                        grad.setColorAt(0.95, QColor("#FF4D6D"))
                     p.setBrush(grad)
                     p.drawRect(QRectF(bx, fy, bar_w, fh))
 
                 # Channel number
-                p.setPen(QColor("#8E8E8E") if is_on else QColor("#D64545"))
+                p.setPen(QColor("#B7AEDB") if is_on else QColor("#FF4D6D"))
                 p.setFont(font_num)
                 p.drawText(QRectF(cx - slot_w / 2, bottom_y + 4, slot_w, 14), Qt.AlignmentFlag.AlignCenter, f"{i + 1:02d}")
 
                 # Short channel name
                 nm = self.names[i] if i < len(self.names) else ""
                 if nm and slot_w >= 22:
-                    p.setPen(QColor("#B8B8B8") if is_on else QColor("#5A5A5A"))
+                    p.setPen(QColor("#EDE9FE") if is_on else QColor("#6B6396"))
                     p.setFont(font_name)
                     short = nm[:4] if slot_w < 36 else nm[:6]
                     p.drawText(QRectF(cx - slot_w / 2, bottom_y + 19, slot_w, 16), Qt.AlignmentFlag.AlignCenter, short)
@@ -863,11 +864,11 @@ def _build_qt_app():
         def paintEvent(self, ev):
             p = QPainter(self)
             w, h = self.width(), self.height()
-            p.fillRect(0, 0, w, h, QColor("#141414"))
+            p.fillRect(0, 0, w, h, QColor(14, 10, 38, 120))
 
             # Top time ruler
-            p.fillRect(0, 0, w, self.RULER_H, QColor("#1E1E1E"))
-            p.setPen(QColor("#303030"))
+            p.fillRect(0, 0, w, self.RULER_H, QColor(255, 255, 255, 18))
+            p.setPen(QColor(255, 255, 255, 50))
             p.drawLine(0, self.RULER_H, w, self.RULER_H)
 
             wave_top = self.RULER_H + 1
@@ -875,7 +876,7 @@ def _build_qt_app():
             mid_y = wave_top + wave_h * 0.5
 
             if self.data is None or self.data.duration_s <= 0:
-                p.setPen(QColor("#6E6E6E"))
+                p.setPen(QColor("#B7AEDB"))
                 p.drawText(
                     QRectF(0, wave_top, w, wave_h),
                     Qt.AlignmentFlag.AlignCenter,
@@ -897,19 +898,19 @@ def _build_qt_app():
             t = t0
             while t < self.view_end:
                 tx = int(self._s_to_x(t))
-                p.setPen(QColor("#242424"))
+                p.setPen(QColor(255, 255, 255, 18))
                 p.drawLine(tx, wave_top, tx, h)
-                p.setPen(QColor("#444444"))
+                p.setPen(QColor(255, 255, 255, 50))
                 p.drawLine(tx, self.RULER_H - 6, tx, self.RULER_H)
-                p.setPen(QColor("#8E8E8E"))
+                p.setPen(QColor("#B7AEDB"))
                 mm, ss = int(t // 60), int(t % 60)
                 p.drawText(tx + 3, self.RULER_H - 6, f"{mm:02d}:{ss:02d}")
                 t += step
 
             # Center & -6 dB reference lines
-            p.setPen(QColor("#262626"))
+            p.setPen(QColor(255, 255, 255, 22))
             p.drawLine(0, int(mid_y), w, int(mid_y))
-            p.setPen(QColor("#1D1D1D"))
+            p.setPen(QColor(255, 255, 255, 12))
             p.drawLine(0, int(mid_y - wave_h * 0.25), w, int(mid_y - wave_h * 0.25))
             p.drawLine(0, int(mid_y + wave_h * 0.25), w, int(mid_y + wave_h * 0.25))
 
@@ -920,7 +921,7 @@ def _build_qt_app():
             dur = self.data.duration_s
             scale_y = (wave_h * 0.46)
 
-            pen_wave = QPen(QColor("#2E9E5B"))
+            pen_wave = QPen(QColor("#3DFF8F"))
             pen_wave.setWidth(1)
             p.setPen(pen_wave)
             for px in range(w):
@@ -948,7 +949,7 @@ def _build_qt_app():
                 # Highlight inside selection
                 p.fillRect(max(0, sx0), wave_top, min(w, sx1) - max(0, sx0), wave_h, QColor(20, 115, 230, 52))
                 # Crisp handles
-                p.setPen(QPen(QColor("#2680EB"), 2))
+                p.setPen(QPen(QColor("#F472B6"), 2))
                 if 0 <= sx0 <= w:
                     p.drawLine(sx0, self.RULER_H, sx0, h)
                 if 0 <= sx1 <= w:
@@ -957,7 +958,7 @@ def _build_qt_app():
             # Playhead cursor (amber)
             px_h = int(self._s_to_x(self.playhead_s))
             if 0 <= px_h <= w:
-                p.setPen(QPen(QColor("#E0B24C"), 1))
+                p.setPen(QPen(QColor("#FF9F1C"), 1))
                 p.drawLine(px_h, 0, px_h, h)
 
             p.end()
@@ -1349,7 +1350,7 @@ def _build_qt_app():
             dz_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
             dz_l.setSpacing(10)
             dz_title = QLabel("X-Live 세션 폴더 또는 멀티트랙 WAV 파일을 여기에 드래그하세요")
-            dz_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #CCCCCC;")
+            dz_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #EDE9FE;")
             dz_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
             dz_sub = QLabel("00000001.WAV 세션 폴더 및 WAV / FLAC / AIFF 멀티트랙 지원")
             dz_sub.setObjectName("Muted")
@@ -2242,8 +2243,8 @@ def _build_qt_app():
                 f"{p.duration_s / 60:.1f}분  ·  {p.fs} Hz"
             )
             self.session_pill.setStyleSheet(
-                "background-color: #1A1A1A; color: #CCCCCC; border: 1px solid #3A3A3A; "
-                "border-radius: 0px; padding: 3px 9px; font-size: 11px;"
+                "background-color: rgba(255, 255, 255, 0.12); color: #EDE9FE; "
+                "border: 1px solid rgba(255, 255, 255, 0.28); border-radius: 11px; padding: 3px 11px; font-size: 11px;"
             )
             self.stack.setCurrentIndex(1)
             self._refresh_table()
@@ -2865,9 +2866,19 @@ def main():
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    from .hud import futurize_qss
+    from PySide6.QtGui import QColor, QPalette
 
-    app.setStyleSheet(futurize_qss(DARK_QSS))
+    from .theme import POPUP, TEXT, glass_qss
+
+    pal = app.palette()
+    for role, col in ((QPalette.ColorRole.Window, POPUP), (QPalette.ColorRole.Base, "#1F1846"),
+                      (QPalette.ColorRole.WindowText, TEXT), (QPalette.ColorRole.Text, TEXT),
+                      (QPalette.ColorRole.ButtonText, TEXT), (QPalette.ColorRole.Button, "#3A2F73"),
+                      (QPalette.ColorRole.Highlight, "#8B5CF6"), (QPalette.ColorRole.ToolTipBase, POPUP),
+                      (QPalette.ColorRole.ToolTipText, TEXT)):
+        pal.setColor(role, QColor(col))
+    app.setPalette(pal)
+    app.setStyleSheet(glass_qss(DARK_QSS))
     icon_path = Path(__file__).with_name("icon.png")
     if icon_path.is_file():
         icon = QIcon(str(icon_path))
