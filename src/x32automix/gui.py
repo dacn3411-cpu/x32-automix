@@ -2249,6 +2249,7 @@ def _build_qt_app():
             self.stack.setCurrentIndex(1)
             self._refresh_table()
             use_tpl = self.rb_tpl.isChecked() and not has_osc_roles
+            self.hud.start("analyze")
             self._run(lambda: self._job_analyze(use_tpl))
 
         def _job_analyze(self, use_tpl: bool):
@@ -2259,7 +2260,8 @@ def _build_qt_app():
                 except (OSError, ValueError):
                     tpl = None
             # Tracks already named/assigned via OSC keep their roles; remaining "other" tracks get auto-classified
-            analyze(self.project, self._emit_progress, self.cancel, auto_roles=tpl is None)
+            analyze(self.project, self._emit_progress, self.cancel, auto_roles=tpl is None,
+                    monitor=self._hud_monitor)
             n = self.project.apply_template(tpl) if tpl else None
             mute_silent(self.project)
             if tpl:
@@ -2606,7 +2608,7 @@ def _build_qt_app():
                 out = out_dir / f"{stem}_{i}{ext}"
                 i += 1
             mp3 = FORMATS[self.cb_fmt.currentText()] == "mp3"
-            self.hud.start()
+            self.hud.start("mix")
             self._run(lambda: self._job_render(st, out, mp3))
 
         def _job_render(self, st: MixSettings, out: Path, mp3: bool = False):
@@ -2746,6 +2748,8 @@ def _build_qt_app():
             if kind == "loaded":
                 self._handle_loaded(data)
             elif kind == "analyzed":
+                if self.hud.isVisible():
+                    self.hud.finish(True)
                 self.prog.setValue(1000)
                 self.pct_lbl.setText("100%")
                 self._refresh_table()

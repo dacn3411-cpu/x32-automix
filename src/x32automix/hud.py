@@ -1,7 +1,9 @@
-"""Futuristic "mix core" HUD shown over the main window while a mix renders.
+"""Full-window HUD shown over the main window while a job runs.
 
-Everything on it is driven by real render data: the progress callback, the strip plans,
-per-channel levels and the spectrum of the blocks the engine is writing.
+Two looks, both driven by real data (progress callback, strip plans, per-channel
+levels and the spectrum of the blocks being read or written):
+- "analyze": frosted-glass "analysis core" while the show is scanned
+- "mix":     sci-fi holographic "mix core" (cyan HUD) while a mix renders
 """
 from __future__ import annotations
 
@@ -10,7 +12,8 @@ import time
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen, QRadialGradient
+from PySide6.QtGui import (QColor, QConicalGradient, QFont, QLinearGradient, QPainter, QPainterPath, QPen,
+                           QPolygonF, QRadialGradient)
 from PySide6.QtWidgets import QPushButton, QWidget
 
 from .roles import ROLES
@@ -24,7 +27,16 @@ GREEN = QColor(61, 255, 143)
 PINK = QColor(244, 114, 182)
 TEXT = QColor(237, 233, 254)
 
+# sci-fi palette: holographic cyan on deep navy, amber/red alerts
+HOLO = QColor(0, 229, 255)
+HOLO_DIM = QColor(0, 150, 190)
+HOLO_FAINT = QColor(0, 229, 255, 40)
+HOLO_TEXT = QColor(190, 248, 255)
+HOLO_WARN = QColor(255, 176, 32)
+HOLO_HOT = QColor(255, 60, 90)
+
 STAGES = ["CHANNEL STRIPS", "AUTO BALANCE", "MIX BUS + VERB", "BUS GLUE", "MASTER / LIMIT", "EXPORT"]
+ANALYZE_STAGES = ["LEVEL / LUFS SCAN", "SPECTRUM MAP", "ROLE DETECT", "VOICE ID"]
 N_BANDS = 48
 _EDGES = np.geomspace(40, 16000, N_BANDS + 1)
 _FFT_N = 4096
@@ -78,6 +90,15 @@ def plan_line(num: int, track, p) -> str:
     return "  ".join(parts)
 
 
+def analyze_stage(frac: float, msg: str) -> int:
+    """Index into ANALYZE_STAGES for an analysis progress message."""
+    if "남/여" in msg:
+        return 3
+    if "판별" in msg:
+        return 2
+    return 1 if frac >= 0.5 else 0
+
+
 # ------------------------------------------------------------------ widget
 
 class MixHud(QWidget):
@@ -92,16 +113,17 @@ class MixHud(QWidget):
         self.big = QFont("Bahnschrift", 40, QFont.Weight.DemiBold)
         self.btn = QPushButton("■  ABORT", self)
         self.btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn.setStyleSheet(
-            "QPushButton{background:rgba(255,77,109,40);color:#FFD0DA;border:1px solid rgba(255,77,109,160);"
-            "border-radius:12px;font:bold 11px 'Segoe UI';padding:7px 18px}"
-            "QPushButton:hover{background:rgba(255,77,109,90)}"
-        )
         self.btn.clicked.connect(self.abort.emit)
         self.timer = QTimer(self)
         self.timer.setInterval(33)
         self.timer.timeout.connect(self._tick)
+        self.gen = 0
+        self.mode = "mix"
         self.reset()
+
+    @property
+    def stages(self) -> list[str]:
+        return ANALYZE_STAGES if self.mode == "analyze" else STAGES
 
     # ---- state
     def reset(self):
@@ -123,9 +145,26 @@ class MixHud(QWidget):
         self.typed = 0
         self.faders_seen = False
 
-    def start(self):
+    def start(self, mode: str = "mix"):
+        self.gen += 1  # a pending close from the previous job must not hide this one
+        self.mode = mode
         self.reset()
-        self.log("MIX CORE ONLINE · 렌더 엔진 연결")
+        if mode == "analyze":
+            self.btn.setStyleSheet(
+                "QPushButton{background:rgba(255,77,109,40);color:#FFD0DA;border:1px solid rgba(255,77,109,160);"
+                "border-radius:12px;font:bold 11px 'Segoe UI';padding:7px 18px}"
+                "QPushButton:hover{background:rgba(255,77,109,90)}"
+            )
+            self.log("ANALYSIS CORE ONLINE · 멀티트랙 스캔 시작")
+            self.log(f"▶ STAGE 1/{len(ANALYZE_STAGES)}  {ANALYZE_STAGES[0]}")
+        else:
+            self.btn.setStyleSheet(
+                "QPushButton{background:rgba(255,60,90,30);color:#FFC2CE;border:1px solid #FF3C5A;"
+                "border-radius:0px;font:bold 11px 'Consolas';padding:7px 18px;letter-spacing:2px}"
+                "QPushButton:hover{background:rgba(255,60,90,90)}"
+            )
+            self.log("MIX CORE ONLINE · 렌더 엔진 연결")
+        self.resizeEvent(None)
         self.setGeometry(self.parentWidget().rect())
         self.raise_()
         self.show()
@@ -134,10 +173,16 @@ class MixHud(QWidget):
     def finish(self, ok: bool):
         self.done = True
         self.frac = 1.0 if ok else self.frac
-        self.log("MIX COMPLETE ✓ 저장 완료" if ok else "PROCESS HALTED")
-        QTimer.singleShot(1400 if ok else 300, self._close)
+        if ok:
+            self.log("ANALYSIS COMPLETE ✓ 트랙 판별 완료" if self.mode == "analyze" else "MIX COMPLETE ✓ 저장 완료")
+        else:
+            self.log("PROCESS HALTED")
+        gen = self.gen
+        QTimer.singleShot(1400 if ok else 300, lambda: self._close(gen))
 
-    def _close(self):
+    def _close(self, gen: int | None = None):
+        if gen is not None and gen != self.gen:
+            return
         self.timer.stop()
         self.hide()
 
@@ -148,7 +193,9 @@ class MixHud(QWidget):
     def on_progress(self, frac: float, msg: str):
         self.frac = max(0.0, min(1.0, frac))
         self.msg = msg
-        if "MP3" in msg:
+        if self.mode == "analyze":
+            st = analyze_stage(frac, msg)
+        elif "MP3" in msg:
             st = 5
         elif frac >= 0.85:
             st = 4
@@ -160,10 +207,15 @@ class MixHud(QWidget):
             st = 1 if self.faders_seen else 0
         if st != self.stage and not self.done:
             self.stage = st
-            self.log(f"▶ STAGE {st + 1}/6  {STAGES[st]}")
+            self.log(f"▶ STAGE {st + 1}/{len(self.stages)}  {self.stages[st]}")
 
     def on_data(self, kind: str, data):
-        if kind == "plan":
+        if kind == "tracks":
+            self.log(f"{len(data)} TRACKS LINKED · 입력 채널 연결")
+            for i, t in enumerate(data, 1):
+                self.names[t.key] = t.name
+                self.log(f"CH{i:02d} {t.name[:16]:<16} SR OK  READ")
+        elif kind == "plan":
             self.log(f"{len(data)} CHANNELS ARMED · 채널 스트립 구성")
             for i, (t, p) in enumerate(data, 1):
                 self.names[t.key] = t.name
@@ -201,12 +253,26 @@ class MixHud(QWidget):
 
     def resizeEvent(self, e):
         self.btn.move(self.width() - self.btn.sizeHint().width() - 24, 18)
-        super().resizeEvent(e)
+        if e is not None:
+            super().resizeEvent(e)
+
+    def _shown_lines(self, rows: int) -> list[str]:
+        cursor = "█" if int(time.monotonic() * 4) % 2 else ""
+        out = self.lines + ([self.typing[: self.typed] + cursor] if self.typing else [])
+        return out[-rows:]
 
     # ---- painting
     def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self.mode == "analyze":
+            self._paint_glass(p)
+        else:
+            self._paint_scifi(p)
+        p.end()
+
+    # ================================================================== glass look (analysis)
+    def _paint_glass(self, p: QPainter):
         w, h = self.width(), self.height()
         t = time.monotonic() - self.t0
         bg = QLinearGradient(0, 0, w, h)
@@ -226,10 +292,10 @@ class MixHud(QWidget):
         # header
         p.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
         p.setPen(QColor(255, 255, 255))
-        p.drawText(24, 34, "X32 AutoMix  ·  Mix Core")
+        p.drawText(24, 34, "X32 AutoMix  ·  Analysis Core")
         p.setFont(self.mono)
         p.setPen(CYAN_DIM)
-        el = int(time.monotonic() - self.t0)
+        el = int(t)
         p.drawText(24, 50, f"T+{el // 60:02d}:{el % 60:02d}   {self.msg}")
 
         spec_h = max(90, int(h * 0.2))
@@ -239,8 +305,7 @@ class MixHud(QWidget):
         self._stages(p, QRectF(24, body_bot - 50, left_w - 24, 40))
         self._telemetry(p, QRectF(left_w + 10, body_top, w - left_w - 34, body_bot - body_top - 96))
         self._meters(p, QRectF(left_w + 10, body_bot - 86, w - left_w - 34, 80))
-        self._spectrum(p, QRectF(24, h - spec_h - 16, w - 48, spec_h))
-        p.end()
+        self._spectrum(p, QRectF(24, h - spec_h - 16, w - 48, spec_h), "INPUT SPECTRUM (SUM)  40Hz — 16kHz")
 
     def _glow_arc(self, p, r: QRectF, start: float, span: float, color: QColor, width: float):
         c = QColor(color)
@@ -256,7 +321,7 @@ class MixHud(QWidget):
         if rad < 40:
             return
         sq = lambda r: QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r)  # noqa: E731
-        col = AMBER if self.stage == 4 else (GREEN if self.done else PINK)
+        col = GREEN if self.done else PINK
         disc = QRadialGradient(c, rad)
         disc.setColorAt(0, QColor(255, 255, 255, 30))
         disc.setColorAt(1, QColor(255, 255, 255, 8))
@@ -303,13 +368,13 @@ class MixHud(QWidget):
         p.setFont(self.mono)
         p.setPen(TEXT)
         p.drawText(QRectF(c.x() - rad, c.y() + rad * 0.26, 2 * rad, 20),
-                   Qt.AlignmentFlag.AlignCenter, STAGES[self.stage])
+                   Qt.AlignmentFlag.AlignCenter, self.stages[self.stage])
 
     def _stages(self, p: QPainter, r: QRectF):
-        n = len(STAGES)
-        cw = r.width() / n
+        names = self.stages
+        cw = r.width() / len(names)
         p.setFont(QFont("Consolas", 7))
-        for i, name in enumerate(STAGES):
+        for i, name in enumerate(names):
             box = QRectF(r.x() + i * cw + 2, r.y(), cw - 4, r.height())
             if i < self.stage or self.done:
                 fill, pen, txt = QColor(196, 181, 253, 40), CYAN_DIM, TEXT
@@ -341,13 +406,10 @@ class MixHud(QWidget):
         p.drawText(QPointF(r.left() + 10, r.top() - 6), title)
 
     def _telemetry(self, p: QPainter, r: QRectF):
-        self._frame(p, r, "TELEMETRY · 적용 중인 처리")
+        self._frame(p, r, "TELEMETRY · 분석 로그")
         p.setFont(self.mono)
         lh = 17
-        rows = max(1, int((r.height() - 12) // lh))
-        shown = self.lines + ([self.typing[: self.typed] + ("█" if int(time.monotonic() * 4) % 2 else "")]
-                              if self.typing else [])
-        shown = shown[-rows:]
+        shown = self._shown_lines(max(1, int((r.height() - 12) // lh)))
         p.save()
         p.setClipRect(r.adjusted(6, 4, -6, -4))
         for i, line in enumerate(shown):
@@ -379,8 +441,8 @@ class MixHud(QWidget):
             p.setFont(QFont("Consolas", 7))
             p.drawText(QRectF(x, r.bottom() - 15, bw, 12), Qt.AlignmentFlag.AlignCenter, f"{i + 1}")
 
-    def _spectrum(self, p: QPainter, r: QRectF):
-        self._frame(p, r, "MASTER SPECTRUM  40Hz — 16kHz")
+    def _spectrum(self, p: QPainter, r: QRectF, title: str):
+        self._frame(p, r, title)
         bw = (r.width() - 16) / N_BANDS
         for i in range(N_BANDS):
             f = max(0.0, min(1.0, (self.bands[i] + 80) / 74))
@@ -396,3 +458,312 @@ class MixHud(QWidget):
                 p.fillRect(QRectF(x + 1, y - seg + 1, bw - 3, seg - 2), c)
                 y -= seg
             p.fillRect(QRectF(x + 1, r.bottom() - 6 - (r.height() - 14) * cap - 2, bw - 3, 2), QColor(255, 255, 255, 200))
+
+    # ================================================================== sci-fi HUD look (mix)
+    def _paint_scifi(self, p: QPainter):
+        w, h = self.width(), self.height()
+        t = time.monotonic() - self.t0
+
+        # deep space backdrop + vignette
+        bg = QRadialGradient(QPointF(w * 0.35, h * 0.45), max(w, h) * 0.9)
+        bg.setColorAt(0, QColor(4, 32, 52, 252))
+        bg.setColorAt(0.55, QColor(2, 14, 28, 252))
+        bg.setColorAt(1, QColor(0, 3, 8, 252))
+        p.fillRect(self.rect(), bg)
+
+        # perspective-free tactical grid
+        p.setPen(QPen(QColor(0, 229, 255, 14), 1))
+        step = 32
+        for x in range(0, w, step):
+            p.drawLine(x, 0, x, h)
+        for y in range(0, h, step):
+            p.drawLine(0, y, w, y)
+        p.setPen(QPen(QColor(0, 229, 255, 30), 1))
+        for x in range(0, w, step * 4):
+            for y in range(0, h, step * 4):
+                p.drawLine(x - 4, y, x + 4, y)
+                p.drawLine(x, y - 4, x, y + 4)
+
+        # moving scan band
+        sy = (t * 140) % (h + 200) - 100
+        sg = QLinearGradient(0, sy - 60, 0, sy + 4)
+        sg.setColorAt(0, QColor(0, 229, 255, 0))
+        sg.setColorAt(1, QColor(0, 229, 255, 34))
+        p.fillRect(QRectF(0, sy - 60, w, 64), sg)
+        p.setPen(QPen(QColor(0, 229, 255, 90), 1))
+        p.drawLine(QPointF(0, sy + 4), QPointF(w, sy + 4))
+
+        # screen corner brackets
+        self._brackets(p, QRectF(8, 8, w - 16, h - 16), 28, QColor(0, 229, 255, 160), 2)
+
+        # header bar
+        p.setFont(QFont("Bahnschrift", 15, QFont.Weight.DemiBold))
+        p.setPen(HOLO)
+        p.drawText(28, 38, "X32 AUTOMIX  //  MIX CORE")
+        blink = int(t * 2) % 2
+        p.setBrush(HOLO_HOT if blink else QColor(255, 60, 90, 60))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(300, 32), 4, 4)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setFont(QFont("Consolas", 9))
+        p.setPen(HOLO_WARN)
+        p.drawText(310, 36, "LIVE RENDER")
+        el = int(t)
+        p.setPen(HOLO_DIM)
+        p.drawText(28, 56, f"T+{el // 60:02d}:{el % 60:02d}.{int(t * 10) % 10}   SYS ▸ {self.msg}")
+        # fake-but-honest hex ticker: hashes of elapsed frames, purely decorative
+        hx = " ".join(f"{(int(t * 30) * 2654435761 + i * 97) & 0xFFFF:04X}" for i in range(8))
+        p.setPen(QColor(0, 229, 255, 70))
+        p.drawText(QRectF(0, 56, w - 28, 16), Qt.AlignmentFlag.AlignRight, hx)
+
+        spec_h = max(100, int(h * 0.22))
+        body_top, body_bot = 80, h - spec_h - 34
+        left_w = int(w * 0.42)
+        self._holo_core(p, QRectF(16, body_top, left_w - 16, body_bot - body_top - 62), t)
+        self._holo_stages(p, QRectF(28, body_bot - 50, left_w - 28, 38), t)
+        self._holo_telemetry(p, QRectF(left_w + 14, body_top + 10, w - left_w - 42, body_bot - body_top - 112))
+        self._holo_meters(p, QRectF(left_w + 14, body_bot - 88, w - left_w - 42, 82))
+        self._holo_spectrum(p, QRectF(28, h - spec_h - 18, w - 56, spec_h))
+
+    @staticmethod
+    def _brackets(p: QPainter, r: QRectF, n: float, col: QColor, width: float):
+        p.setPen(QPen(col, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap))
+        l, tp, rt, b = r.left(), r.top(), r.right(), r.bottom()
+        for (x, y, dx, dy) in ((l, tp, 1, 1), (rt, tp, -1, 1), (l, b, 1, -1), (rt, b, -1, -1)):
+            p.drawLine(QPointF(x, y), QPointF(x + dx * n, y))
+            p.drawLine(QPointF(x, y), QPointF(x, y + dy * n))
+
+    def _holo_frame(self, p: QPainter, r: QRectF, title: str):
+        """Chamfered tactical panel with glowing corner brackets and a title tab."""
+        c = 12
+        path = QPainterPath()
+        path.moveTo(r.left() + c, r.top())
+        path.lineTo(r.right(), r.top())
+        path.lineTo(r.right(), r.bottom() - c)
+        path.lineTo(r.right() - c, r.bottom())
+        path.lineTo(r.left(), r.bottom())
+        path.lineTo(r.left(), r.top() + c)
+        path.closeSubpath()
+        g = QLinearGradient(0, r.top(), 0, r.bottom())
+        g.setColorAt(0, QColor(0, 60, 90, 120))
+        g.setColorAt(1, QColor(0, 20, 36, 150))
+        p.setBrush(g)
+        p.setPen(QPen(QColor(0, 229, 255, 70), 1))
+        p.drawPath(path)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        self._brackets(p, r.adjusted(-3, -3, 3, 3), 14, HOLO, 2)
+        # title tab
+        p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        tw = p.fontMetrics().horizontalAdvance(title) + 20
+        tab = QPolygonF([QPointF(r.left() + 18, r.top() - 16), QPointF(r.left() + 18 + tw, r.top() - 16),
+                         QPointF(r.left() + 26 + tw, r.top()), QPointF(r.left() + 18, r.top())])
+        p.setBrush(QColor(0, 229, 255, 40))
+        p.setPen(QPen(QColor(0, 229, 255, 150), 1))
+        p.drawPolygon(tab)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(HOLO)
+        p.drawText(QPointF(r.left() + 28, r.top() - 4), title)
+
+    def _holo_arc(self, p, r: QRectF, start: float, span: float, color: QColor, width: float):
+        for mult, alpha in ((4.0, 25), (2.2, 60)):
+            c = QColor(color)
+            c.setAlpha(alpha)
+            p.setPen(QPen(c, width * mult, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+            p.drawArc(r, int(start * 16), int(span * 16))
+        p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+        p.drawArc(r, int(start * 16), int(span * 16))
+
+    def _holo_core(self, p: QPainter, area: QRectF, t: float):
+        c = area.center()
+        rad = min(area.width(), area.height()) / 2 - 14
+        if rad < 40:
+            return
+        sq = lambda r: QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r)  # noqa: E731
+        col = QColor(61, 255, 143) if self.done else (HOLO_WARN if self.stage == 4 else HOLO)
+
+        # crosshair + range rings
+        p.setPen(QPen(QColor(0, 229, 255, 45), 1, Qt.PenStyle.DashLine))
+        p.drawLine(QPointF(c.x() - rad - 30, c.y()), QPointF(c.x() + rad + 30, c.y()))
+        p.drawLine(QPointF(c.x(), c.y() - rad - 20), QPointF(c.x(), c.y() + rad + 20))
+        for rr in (1.0, 0.62, 0.34):
+            p.drawEllipse(sq(rad * rr))
+
+        # radar sweep
+        sweep = QConicalGradient(c, -t * 90)
+        sweep.setColorAt(0.0, QColor(0, 229, 255, 110))
+        sweep.setColorAt(0.12, QColor(0, 229, 255, 0))
+        sweep.setColorAt(1.0, QColor(0, 229, 255, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(sweep)
+        p.drawEllipse(sq(rad))
+
+        # core glow + pulse
+        grad = QRadialGradient(c, rad * 0.5)
+        pulse = 0.5 + 0.5 * math.sin(t * 4.0)
+        grad.setColorAt(0, QColor(col.red(), col.green(), col.blue(), int(90 + 70 * pulse)))
+        grad.setColorAt(0.6, QColor(col.red(), col.green(), col.blue(), 30))
+        grad.setColorAt(1, QColor(0, 0, 0, 0))
+        p.setBrush(grad)
+        p.drawEllipse(sq(rad * 0.5))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+        # outer graduated ring with degree labels (slow spin)
+        p.save()
+        p.translate(c)
+        p.rotate(-t * 8)
+        p.setFont(QFont("Consolas", 7))
+        for i in range(120):
+            a = math.radians(i * 3)
+            major = i % 10 == 0
+            r1 = rad + (10 if major else 5)
+            p.setPen(QPen(QColor(0, 229, 255, 200 if major else 70), 1.2))
+            p.drawLine(QPointF(math.cos(a) * (rad + 2), math.sin(a) * (rad + 2)),
+                       QPointF(math.cos(a) * r1, math.sin(a) * r1))
+        p.restore()
+
+        # counter-rotating hologram segments
+        for k, (rr, spd, n, span) in enumerate(((0.9, -50, 3, 60), (0.74, 80, 5, 28), (0.42, -140, 8, 14))):
+            for j in range(n):
+                self._holo_arc(p, sq(rad * rr), t * spd + j * 360 / n, span, HOLO_DIM, 2 if k else 3)
+
+        # level-reactive hexagon: radius follows overall output level
+        lv = max(self.shown_lv.values(), default=-90.0)
+        k = max(0.0, min(1.0, (lv + 50) / 50))
+        hr = rad * (0.24 + 0.08 * k)
+        hexa = QPolygonF([QPointF(c.x() + hr * math.cos(math.radians(60 * i + t * 30)),
+                                  c.y() + hr * math.sin(math.radians(60 * i + t * 30))) for i in range(6)])
+        p.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 180), 1.5))
+        p.drawPolygon(hexa)
+
+        # progress arc
+        p.setPen(QPen(QColor(0, 229, 255, 30), 10))
+        p.drawEllipse(sq(rad * 0.82))
+        self._holo_arc(p, sq(rad * 0.82), 90, -360 * self.shown, col, 5)
+        # progress head marker
+        ang = math.radians(90 - 360 * self.shown)
+        hp = QPointF(c.x() + math.cos(ang) * rad * 0.82, c.y() - math.sin(ang) * rad * 0.82)
+        p.setBrush(QColor(255, 255, 255))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(hp, 4, 4)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+        # readouts
+        p.setPen(QColor(235, 252, 255))
+        p.setFont(QFont("Bahnschrift", 44, QFont.Weight.DemiBold))
+        p.drawText(sq(rad * 0.6), Qt.AlignmentFlag.AlignCenter, f"{int(self.shown * 100)}%")
+        p.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
+        p.setPen(col)
+        p.drawText(QRectF(c.x() - rad, c.y() + rad * 0.3, 2 * rad, 18),
+                   Qt.AlignmentFlag.AlignCenter, f"◆ {self.stages[self.stage]} ◆")
+        p.setFont(QFont("Consolas", 8))
+        p.setPen(HOLO_DIM)
+        p.drawText(QRectF(c.x() - rad, c.y() - rad * 0.42, 2 * rad, 14),
+                   Qt.AlignmentFlag.AlignCenter, f"OUT {lv:+.1f} dB" if lv > -89 else "OUT  --.- dB")
+
+    def _holo_stages(self, p: QPainter, r: QRectF, t: float):
+        names = self.stages
+        cw = r.width() / len(names)
+        p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+        for i, name in enumerate(names):
+            x0, x1 = r.x() + i * cw, r.x() + (i + 1) * cw - 3
+            chev = QPolygonF([QPointF(x0, r.top()), QPointF(x1 - 8, r.top()), QPointF(x1, r.center().y()),
+                              QPointF(x1 - 8, r.bottom()), QPointF(x0, r.bottom()),
+                              QPointF(x0 + (8 if i else 0), r.center().y())])
+            if i < self.stage or self.done:
+                fill, pen, txt = QColor(0, 229, 255, 55), HOLO_DIM, HOLO_TEXT
+            elif i == self.stage:
+                a = int(110 + 90 * (0.5 + 0.5 * math.sin(t * 7)))
+                fill, pen, txt = QColor(0, 229, 255, a), HOLO, QColor(0, 20, 30)
+            else:
+                fill, pen, txt = QColor(0, 229, 255, 8), QColor(0, 229, 255, 50), QColor(0, 150, 190, 150)
+            p.setPen(QPen(pen, 1))
+            p.setBrush(fill)
+            p.drawPolygon(chev)
+            p.setPen(txt)
+            p.drawText(QRectF(x0 + 8, r.top(), x1 - x0 - 16, r.height()),
+                       Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, name)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _holo_telemetry(self, p: QPainter, r: QRectF):
+        self._holo_frame(p, r, "TELEMETRY // 적용 중인 처리")
+        p.setFont(self.mono)
+        lh = 17
+        shown = self._shown_lines(max(1, int((r.height() - 12) // lh)))
+        p.save()
+        p.setClipRect(r.adjusted(6, 4, -6, -4))
+        for i, line in enumerate(shown):
+            last = i == len(shown) - 1
+            y = r.top() + 18 + i * lh
+            if line.startswith("▶"):
+                p.fillRect(QRectF(r.left() + 4, y - 13, r.width() - 8, lh - 1), QColor(255, 176, 32, 28))
+                p.setPen(HOLO_WARN)
+            elif "COMPLETE" in line:
+                p.setPen(QColor(61, 255, 143))
+            elif "HALTED" in line:
+                p.setPen(HOLO_HOT)
+            else:
+                p.setPen(QColor(235, 252, 255) if last else QColor(120, 210, 230))
+            p.drawText(QPointF(r.left() + 12, y), line)
+        p.restore()
+
+    def _holo_meters(self, p: QPainter, r: QRectF):
+        self._holo_frame(p, r, "CHANNEL LEVELS")
+        keys = list(self.names)[:32]
+        if not keys:
+            return
+        bw = (r.width() - 16) / len(keys)
+        inner_h = r.height() - 26
+        for i, k in enumerate(keys):
+            v = self.shown_lv.get(k, -90.0)
+            f = max(0.0, min(1.0, (v + 60) / 60))
+            x = r.left() + 8 + i * bw
+            p.fillRect(QRectF(x + 1, r.top() + 6, bw - 3, inner_h), QColor(0, 229, 255, 14))
+            # segmented LED ladder
+            segs = max(6, int(inner_h // 4))
+            lit = int(segs * f)
+            for s in range(lit):
+                fr = s / segs
+                col = HOLO_HOT if fr > 0.92 else HOLO_WARN if fr > 0.78 else HOLO
+                yy = r.top() + 6 + inner_h - (s + 1) * (inner_h / segs)
+                p.fillRect(QRectF(x + 1, yy + 1, bw - 3, inner_h / segs - 1), col)
+            p.setPen(QColor(0, 180, 210))
+            p.setFont(QFont("Consolas", 7))
+            p.drawText(QRectF(x, r.bottom() - 15, bw, 12), Qt.AlignmentFlag.AlignCenter, f"{i + 1}")
+
+    def _holo_spectrum(self, p: QPainter, r: QRectF):
+        self._holo_frame(p, r, "MASTER SPECTRUM // 40Hz — 16kHz")
+        inner = r.adjusted(10, 8, -10, -18)
+        # dB guide lines
+        p.setFont(QFont("Consolas", 7))
+        for db in (-12, -24, -48):
+            y = inner.bottom() - inner.height() * (db + 80) / 74
+            p.setPen(QPen(QColor(0, 229, 255, 30), 1, Qt.PenStyle.DotLine))
+            p.drawLine(QPointF(inner.left(), y), QPointF(inner.right(), y))
+            p.setPen(QColor(0, 150, 190, 140))
+            p.drawText(QPointF(inner.right() - 26, y - 2), f"{db}")
+        bw = inner.width() / N_BANDS
+        top_pts = []
+        for i in range(N_BANDS):
+            f = max(0.0, min(1.0, (self.bands[i] + 80) / 74))
+            cap = max(0.0, min(1.0, (self.caps[i] + 80) / 74))
+            x = inner.left() + i * bw
+            hh = inner.height() * f
+            g = QLinearGradient(0, inner.bottom(), 0, inner.bottom() - inner.height())
+            g.setColorAt(0, QColor(0, 120, 170, 200))
+            g.setColorAt(0.6, QColor(0, 229, 255, 230))
+            g.setColorAt(1, QColor(235, 252, 255, 255))
+            p.fillRect(QRectF(x + 1, inner.bottom() - hh, bw - 3, hh), g)
+            # faint glow halo
+            p.fillRect(QRectF(x - 1, inner.bottom() - hh - 2, bw + 1, hh + 2), QColor(0, 229, 255, 18))
+            cy = inner.bottom() - inner.height() * cap - 2
+            p.fillRect(QRectF(x + 1, cy, bw - 3, 2), HOLO_WARN if cap > 0.85 else QColor(255, 255, 255, 220))
+            top_pts.append(QPointF(x + bw / 2, inner.bottom() - hh))
+        # envelope line over the bars
+        if top_pts:
+            p.setPen(QPen(QColor(235, 252, 255, 160), 1.2))
+            p.drawPolyline(QPolygonF(top_pts))
+        # frequency labels
+        p.setPen(QColor(0, 150, 190, 160))
+        for hz, lab in ((100, "100"), (1000, "1k"), (10000, "10k")):
+            i = float(np.searchsorted(_EDGES, hz))
+            p.drawText(QPointF(inner.left() + i * bw, r.bottom() - 5), lab)

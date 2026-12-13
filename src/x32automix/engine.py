@@ -210,8 +210,13 @@ def mute_silent(project: Project) -> int:
 
 
 def analyze(project: Project, progress: ProgressFn | None = None,
-            cancel: threading.Event | None = None, auto_roles: bool = True) -> None:
+            cancel: threading.Event | None = None, auto_roles: bool = True,
+            monitor: Callable[[str, object], None] | None = None) -> None:
+    """monitor(kind, data), optional, for live displays (called on the analysis thread):
+    "tracks" [track], "block" (mono sum ndarray, {key: rms_db}, "analyze")."""
     fs = project.fs
+    if monitor:
+        monitor("tracks", list(project.tracks))
     nt = len(project.tracks)
     peaks = np.zeros(nt)
     meters = [dsp.LoudnessMeter(fs) for _ in range(nt)]
@@ -228,11 +233,16 @@ def analyze(project: Project, progress: ProgressFn | None = None,
             _check(cancel)
             n = min(BLOCK, project.frames - done)
             blocks = rd.read(n)
+            lv = {} if monitor else None
+            mono = np.zeros(n) if monitor else None
             for ti, t in enumerate(project.tracks):
                 x = blocks[t.stream][:, t.channel]
                 peaks[ti] = max(peaks[ti], float(np.max(np.abs(x))) if len(x) else 0.0)
                 meters[ti].add(x)
                 e = float(np.dot(x, x))
+                if monitor:
+                    lv[t.key] = 10 * math.log10(e / max(len(x), 1) + 1e-12)
+                    mono[: len(x)] += x
                 if e > loud[ti][0]:
                     loud[ti] = (e, done)
                 # shorter files are zero-padded to the project length: keep that out of the level stats
@@ -247,6 +257,8 @@ def analyze(project: Project, progress: ProgressFn | None = None,
                 _, p = signal.welch(np.stack([blocks[t.stream][:, t.channel] for t in project.tracks], axis=1),
                                     fs=fs, nperseg=nper, axis=0, detrend=False)
                 psd_acc += p * n
+            if monitor:
+                monitor("block", (mono, lv, "analyze"))
             done += n
             if progress:
                 progress(done / project.frames, f"분석 중… {done / fs:,.0f}/{project.frames / fs:,.0f}초"
