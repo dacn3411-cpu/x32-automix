@@ -38,7 +38,7 @@ Behringer X32/M32 멀티트랙 녹음을 **라이브 32채널 녹음 → 자동 
 |---|---|---|
 | Windows 10/11 (64bit) | `X32AutoMix-Setup-x.y.z.exe` | 설치형. 처음 실행 시 SmartScreen 경고가 나오면 **추가 정보 → 실행** (코드 서명 인증서가 없어서 나오는 경고입니다) |
 | Windows 포터블 | `X32AutoMix-x.y.z-windows-portable.zip` | 압축 풀고 `X32AutoMix.exe` 실행 |
-| macOS (Apple Silicon) | `X32AutoMix-x.y.z-macos-arm64.dmg` | 앱을 Applications로 끌어다 놓기. 처음엔 **우클릭 → 열기** (공증되지 않은 앱) |
+| macOS (Apple Silicon, 수동 빌드) | `X32AutoMix-x.y.z-macos-arm64.dmg` | 앱을 Applications로 끌어다 놓기. 처음엔 **우클릭 → 열기** (공증되지 않은 앱) |
 
 ## 사용법
 

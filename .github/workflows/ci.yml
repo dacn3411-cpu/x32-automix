@@ -9,11 +9,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS is left out: GitHub's hosted macOS runners are often unavailable, and a job that
+        # never gets a runner fails the whole run (continue-on-error does not cover that).
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    # macOS hosted runners are frequently out of capacity ("job was not acquired by Runner");
-    # that is not a code failure, so it must not fail the run and send failure mails.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
