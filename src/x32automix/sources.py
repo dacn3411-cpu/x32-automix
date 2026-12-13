@@ -78,6 +78,43 @@ def find_xlive_sessions(folder: Path) -> list[Path]:
     return out
 
 
+def list_removable_drives() -> list[Path]:
+    """Return currently mounted removable drive roots (Windows SD cards / USB sticks)."""
+    import sys
+
+    if sys.platform.startswith("win"):
+        import ctypes
+
+        DRIVE_REMOVABLE = 2
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        drives: list[Path] = []
+        for i in range(26):
+            if mask & (1 << i):
+                root = f"{chr(65 + i)}:\\"
+                if ctypes.windll.kernel32.GetDriveTypeW(root) == DRIVE_REMOVABLE:
+                    drives.append(Path(root))
+        return drives
+    if sys.platform == "darwin":
+        vol = Path("/Volumes")
+        return [p for p in _list_dir(vol) if p.is_dir() and not p.is_symlink()]
+    return []
+
+
+def find_removable_xlive_sessions(drives: list[Path] | None = None) -> list[Path]:
+    """Find X-Live sessions on removable drives, sorted newest-first by mtime."""
+    roots = list_removable_drives() if drives is None else drives
+    sessions: list[tuple[float, Path]] = []
+    for r in roots:
+        for s in find_xlive_sessions(r):
+            try:
+                mt = s.stat().st_mtime
+            except OSError:
+                mt = 0.0
+            sessions.append((mt, s))
+    sessions.sort(key=lambda item: item[0], reverse=True)
+    return [s for _, s in sessions]
+
+
 def discover(paths: list[str | Path]) -> list[Stream]:
     """Turn user-selected files/folders into streams."""
     streams: list[Stream] = []

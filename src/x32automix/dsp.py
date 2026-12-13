@@ -289,6 +289,37 @@ def make_reverb_ir(fs: float, seconds: float = 1.8, predelay_ms: float = 20.0, s
     return ir
 
 
+class StreamFIR:
+    """Mono FIR filter applied block by block (overlap-add, tail carried)."""
+
+    def __init__(self, h: np.ndarray):
+        self.h = np.asarray(h, dtype=np.float64)
+        self.tail = np.zeros(len(self.h) - 1)
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        n = len(x)
+        acc = np.zeros(n + len(self.tail))
+        if np.any(x):
+            acc += signal.oaconvolve(x, self.h)
+        acc[: len(self.tail)] += self.tail
+        self.tail = acc[n:].copy()
+        return acc[:n]
+
+
+class DelayLine:
+    """Integer-sample delay with carried state."""
+
+    def __init__(self, d: int):
+        self.buf = np.zeros(max(int(d), 0))
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        if not len(self.buf):
+            return x
+        xx = np.concatenate([self.buf, x])
+        self.buf = xx[len(x):]
+        return xx[: len(x)]
+
+
 class ConvolutionReverb:
     """Overlap-add FFT convolution of a mono send into a stereo return."""
 

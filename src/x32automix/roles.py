@@ -45,20 +45,25 @@ class RolePreset:
 
 ROLES: dict[str, RolePreset] = {}
 
+# Mix intent: every singer audible on their own, band solid underneath.
+# Instruments other than kick/bass get a -2.5 dB dip at 2.8 kHz (the vocal
+# presence band) and higher HPFs so the low end belongs to kick and bass.
+
 
 def _add(p: RolePreset) -> None:
     ROLES[p.key] = p
 
 
 _add(RolePreset("lead_vocal", "리드 보컬", hpf_hz=90,
-                eq=(EqBand("peak", 300, -2.0, 1.2), EqBand("peak", 3200, 2.0, 1.0),
+                eq=(EqBand("peak", 300, -2.0, 1.2), EqBand("peak", 3200, 3.0, 1.0),
                     EqBand("highshelf", 10000, 2.0, 0.7)),
                 comp_ratio=3.5, comp_depth_db=9, comp_attack_ms=5, comp_release_ms=120,
-                target_lu=0.0, share_factor=0.5, spread=0.0, reverb_send_db=-14))
+                target_lu=0.0, share_factor=0.5, spread=0.0, reverb_send_db=-17))
 _add(RolePreset("backing_vocal", "코러스/백보컬", hpf_hz=120,
-                eq=(EqBand("peak", 300, -3.0, 1.0), EqBand("highshelf", 9000, 2.0, 0.7)),
+                eq=(EqBand("peak", 300, -3.0, 1.0), EqBand("peak", 3200, -1.5, 1.0),
+                    EqBand("highshelf", 9000, 2.0, 0.7)),
                 comp_ratio=4.0, comp_depth_db=9, comp_attack_ms=5, comp_release_ms=120,
-                target_lu=-5.0, spread=0.5, reverb_send_db=-11))
+                target_lu=-6.0, share_factor=0.5, spread=0.8, reverb_send_db=-12))
 _add(RolePreset("speech", "말씀/스피치(MC)", hpf_hz=100,
                 eq=(EqBand("peak", 250, -2.0, 1.0), EqBand("peak", 3000, 1.5, 1.0)),
                 comp_ratio=3.0, comp_depth_db=10, comp_attack_ms=8, comp_release_ms=150,
@@ -84,42 +89,46 @@ _add(RolePreset("overhead", "오버헤드", hpf_hz=150,
                 eq=(EqBand("peak", 400, -2.0, 1.0), EqBand("highshelf", 9000, 1.5, 0.7)),
                 comp_ratio=2.0, comp_depth_db=4, comp_attack_ms=20, comp_release_ms=150,
                 target_lu=-11.0, spread=0.8, reverb_send_db=-20))
-_add(RolePreset("room", "룸/앰비언스", hpf_hz=80,
+_add(RolePreset("drums", "드럼 전체(스테레오/전자드럼)", hpf_hz=30,
+                eq=(EqBand("peak", 400, -2.0, 1.0), EqBand("highshelf", 8000, 1.0, 0.7)),
+                comp_ratio=2.5, comp_depth_db=5, comp_attack_ms=20, comp_release_ms=120,
+                target_lu=-3.0, share_factor=0.5, spread=0.8, reverb_send_db=-22))
+_add(RolePreset("room", "룸/앰비언스", hpf_hz=120,
                 comp_ratio=2.0, comp_depth_db=4, target_lu=-18.0, spread=0.9,
                 adaptive_eq=False))
 _add(RolePreset("bass", "베이스", hpf_hz=35, lpf_hz=8000,
                 eq=(EqBand("peak", 80, 1.5, 1.0), EqBand("peak", 250, -2.5, 1.2),
                     EqBand("peak", 800, 1.5, 1.0)),
-                comp_ratio=4.0, comp_depth_db=8, comp_attack_ms=20, comp_release_ms=150,
-                target_lu=-5.0, share_factor=0.5, reverb_send_db=None))
+                comp_ratio=4.0, comp_depth_db=10, comp_attack_ms=20, comp_release_ms=150,
+                target_lu=-4.0, share_factor=0.5, reverb_send_db=None))
 _add(RolePreset("electric_guitar", "일렉기타", hpf_hz=100, lpf_hz=11000,
-                eq=(EqBand("peak", 350, -2.0, 1.0), EqBand("peak", 2500, 1.0, 1.0)),
+                eq=(EqBand("peak", 350, -2.0, 1.0), EqBand("peak", 2800, -2.5, 1.0)),
                 comp_ratio=2.0, comp_depth_db=4, target_lu=-8.0, spread=0.7,
                 reverb_send_db=-20))
 _add(RolePreset("acoustic_guitar", "어쿠스틱기타", hpf_hz=110,
-                eq=(EqBand("peak", 250, -3.0, 1.0), EqBand("highshelf", 8000, 2.0, 0.7)),
+                eq=(EqBand("peak", 250, -3.0, 1.0), EqBand("peak", 2800, -2.5, 1.0), EqBand("highshelf", 8000, 2.0, 0.7)),
                 comp_ratio=3.0, comp_depth_db=6, target_lu=-8.0, spread=0.5,
                 reverb_send_db=-18))
-_add(RolePreset("keys", "건반/피아노", hpf_hz=60,
-                eq=(EqBand("peak", 300, -1.5, 1.0), EqBand("highshelf", 8000, 1.0, 0.7)),
+_add(RolePreset("keys", "건반/피아노", hpf_hz=90,
+                eq=(EqBand("peak", 300, -1.5, 1.0), EqBand("peak", 2800, -2.5, 1.0), EqBand("highshelf", 8000, 1.0, 0.7)),
                 comp_ratio=2.0, comp_depth_db=4, target_lu=-8.0, spread=0.8,
                 reverb_send_db=-18))
-_add(RolePreset("synth", "신스/패드", hpf_hz=80,
-                eq=(EqBand("peak", 300, -1.5, 1.0),),
+_add(RolePreset("synth", "신스/패드", hpf_hz=100,
+                eq=(EqBand("peak", 300, -1.5, 1.0), EqBand("peak", 2800, -2.5, 1.0)),
                 comp_ratio=2.0, comp_depth_db=3, target_lu=-11.0, spread=0.8,
                 reverb_send_db=-22))
 _add(RolePreset("brass", "관악/브라스", hpf_hz=120,
-                eq=(EqBand("peak", 400, -1.5, 1.0), EqBand("peak", 2500, 1.0, 1.0)),
+                eq=(EqBand("peak", 400, -1.5, 1.0), EqBand("peak", 2800, -2.5, 1.0)),
                 comp_ratio=2.5, comp_depth_db=5, target_lu=-9.0, spread=0.5,
                 reverb_send_db=-16))
-_add(RolePreset("strings", "현악", hpf_hz=100,
-                eq=(EqBand("peak", 300, -1.5, 1.0),),
+_add(RolePreset("strings", "현악", hpf_hz=120,
+                eq=(EqBand("peak", 300, -1.5, 1.0), EqBand("peak", 2800, -2.5, 1.0)),
                 comp_ratio=2.0, comp_depth_db=3, target_lu=-10.0, spread=0.6,
                 reverb_send_db=-14))
 _add(RolePreset("percussion", "퍼커션", hpf_hz=150,
                 comp_ratio=2.5, comp_depth_db=4, comp_attack_ms=10, target_lu=-13.0,
                 pan=-0.3, spread=0.5, reverb_send_db=-18))
-_add(RolePreset("other", "기타(일반)", hpf_hz=80,
+_add(RolePreset("other", "기타(일반)", hpf_hz=100, eq=(EqBand("peak", 2800, -2.5, 1.0),),
                 comp_ratio=2.0, comp_depth_db=4, target_lu=-10.0, spread=0.5,
                 reverb_send_db=-20))
 _add(RolePreset("unused", "사용 안 함", hpf_hz=None, adaptive_eq=False))
@@ -144,6 +153,7 @@ _GUESS = [
     ("tom", ["tom", "floor", "ft", "탐", "플로어"]),
     ("overhead", ["oh", "overhead", "cym", "오버헤드", "심벌"]),
     ("room", ["room", "amb", "crowd", "aud", "룸", "앰비"]),
+    ("drums", ["drums", "drum", "kit", "edrum", "e-drum", "vdrum", "드럼"]),
     ("bass", ["bass", "bs", "bgt", "베이스"]),
     ("acoustic_guitar", ["ac", "acou", "agt", "통기타", "어쿠스틱"]),
     ("electric_guitar", ["gtr", "guitar", "egt", "eg", "일렉", "기타"]),
