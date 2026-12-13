@@ -43,6 +43,45 @@ _FFT_N = 4096
 _WIN = np.hanning(_FFT_N)
 
 
+# ------------------------------------------------------------------ decorative code (pure eye candy)
+
+def _fake_code(n: int, seed: int = 7) -> list[str]:
+    """Plausible-looking DSP/asm lines for the scrolling code panels. Decoration only."""
+    r = np.random.default_rng(seed)
+    pats = [
+        lambda: f"0x{r.integers(0, 2**32):08X}:  " + " ".join(f"{b:02X}" for b in r.integers(0, 256, 6)),
+        lambda: f"mov    r{r.integers(0, 16)}, [bus+0x{r.integers(0, 65536):04X}]",
+        lambda: f"vfmadd ymm{r.integers(0, 16)}, ymm{r.integers(0, 16)}, [coef+{r.integers(0, 64) * 32}]",
+        lambda: f"biquad.ch{r.integers(1, 33):02d}.process(f={r.integers(40, 16000)}Hz, q={r.uniform(0.3, 4):.2f})",
+        lambda: f"lufs.k_weight(blk={r.integers(0, 99999):05d}) -> {r.uniform(-40, -8):+.2f} LU",
+        lambda: f"fft[{r.integers(0, 2048):04d}] = {r.uniform(-1, 1):+.4f}{r.uniform(-1, 1):+.4f}i",
+        lambda: f"comp.gr[{r.integers(1, 33):02d}]  {r.uniform(-9, 0):+5.1f} dB  atk {r.integers(1, 30)}ms",
+        lambda: f"limiter.lookahead  tp={r.uniform(-2, -0.1):+.2f} dBTP  ok",
+        lambda: f"jnz    .L{r.integers(100, 999)}    ; block loop",
+        lambda: f"osc  /ch/{r.integers(1, 33):02d}/mix/fader  ,f  {r.uniform(0, 1):.4f}",
+        lambda: f"verb.plate.tail[{r.integers(0, 8)}] *= {r.uniform(0.5, 0.99):.3f}",
+        lambda: f"sync  ▸ frame {r.integers(0, 10**7):07d}  crc {r.integers(0, 2**16):04X}  OK",
+    ]
+    return [pats[int(r.integers(0, len(pats)))]() for _ in range(n)]
+
+
+CODE_LINES = _fake_code(400)
+_HEX = "0123456789ABCDEF"
+
+
+def _rain_columns(n: int, length: int, seed: int = 3) -> list[tuple[str, float, float]]:
+    """(chars, speed px/s, phase) for each background code-rain column."""
+    r = np.random.default_rng(seed)
+    cols = []
+    for _ in range(n):
+        s = "".join(_HEX[i] for i in r.integers(0, 16, length))
+        cols.append((s, float(r.uniform(40, 160)), float(r.uniform(0, 1000))))
+    return cols
+
+
+RAIN = _rain_columns(160, 60)
+
+
 # ------------------------------------------------------------------ data helpers (worker thread)
 
 def spectrum_bands(stereo: np.ndarray, fs: int) -> np.ndarray:
@@ -261,6 +300,70 @@ class MixHud(QWidget):
         out = self.lines + ([self.typing[: self.typed] + cursor] if self.typing else [])
         return out[-rows:]
 
+    # ---- shared eye candy
+    def _code_rain(self, p: QPainter, col: QColor, t: float):
+        """Falling hex columns over the whole backdrop."""
+        w, h = self.width(), self.height()
+        lh = 13
+        step = 22
+        sprites = self._rain_sprites(col, lh)
+        for ci, x in enumerate(range(6, w, step)):
+            _, speed, phase = RAIN[ci % len(RAIN)]
+            pm = sprites[ci % len(sprites)]
+            span = pm.height()
+            y0 = (phase + t * speed) % (h + span) - span
+            p.drawPixmap(int(x), int(y0), pm)
+
+    def _rain_sprites(self, col: QColor, lh: int) -> list:
+        """Pre-rendered rain columns (text layout every frame is far too slow): fading tail, bright head."""
+        key = (col.rgb(), lh)
+        if getattr(self, "_rain_key", None) == key:
+            return self._rain_cache
+        from PySide6.QtGui import QPixmap
+        font = QFont("Consolas", 9)
+        out = []
+        for chars, _, _ in RAIN[:24]:
+            n = len(chars)
+            pm = QPixmap(14, n * lh)
+            pm.fill(Qt.GlobalColor.transparent)
+            q = QPainter(pm)
+            q.setFont(font)
+            for i, ch in enumerate(chars):
+                c = QColor(col)
+                c.setAlpha(170 if i == n - 1 else int(8 + 40 * i / n))
+                q.setPen(c)
+                q.drawText(QPointF(1, (i + 1) * lh - 2), ch)
+            q.end()
+            out.append(pm)
+        self._rain_key, self._rain_cache = key, out
+        return out
+
+    def _code_stream(self, p: QPainter, r: QRectF, t: float, hi: QColor, lo: QColor, speed: float = 60.0):
+        """Fast-scrolling fake code inside r (frame drawn by caller)."""
+        p.save()
+        p.setClipRect(r.adjusted(6, 6, -6, -6))
+        p.setFont(QFont("Consolas", 8))
+        lh = 13
+        rows = int(r.height() // lh) + 2
+        pos = t * speed
+        first = int(pos // lh)
+        off = pos % lh
+        for i in range(rows):
+            line = CODE_LINES[(first + i) % len(CODE_LINES)]
+            y = r.top() + 16 + i * lh - off
+            # rows near the bottom glow brighter, like a live feed
+            k = i / max(rows - 1, 1)
+            c = QColor(hi if k > 0.85 else lo)
+            c.setAlpha(int(70 + 170 * k))
+            p.setPen(c)
+            p.drawText(QPointF(r.left() + 10, y), line)
+        # sweeping highlight bar
+        by = r.top() + (t * 90) % r.height()
+        hb = QColor(hi)
+        hb.setAlpha(28)
+        p.fillRect(QRectF(r.left(), by, r.width(), lh), hb)
+        p.restore()
+
     # ---- painting
     def paintEvent(self, e):
         p = QPainter(self)
@@ -288,6 +391,7 @@ class MixHud(QWidget):
             rg.setColorAt(0, col)
             rg.setColorAt(1, QColor(0, 0, 0, 0))
             p.fillRect(self.rect(), rg)
+        self._code_rain(p, QColor(216, 200, 255), t)
 
         # header
         p.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
@@ -303,7 +407,13 @@ class MixHud(QWidget):
         left_w = int(w * 0.42)
         self._reactor(p, QRectF(0, body_top, left_w, body_bot - body_top - 60), t)
         self._stages(p, QRectF(24, body_bot - 50, left_w - 24, 40))
-        self._telemetry(p, QRectF(left_w + 10, body_top, w - left_w - 34, body_bot - body_top - 96))
+        right_w = w - left_w - 34
+        tel_w = right_w * 0.6
+        tel_h = body_bot - body_top - 96
+        self._telemetry(p, QRectF(left_w + 10, body_top, tel_w - 8, tel_h))
+        code_r = QRectF(left_w + 10 + tel_w, body_top, right_w - tel_w, tel_h)
+        self._frame(p, code_r, "SCAN KERNEL · LIVE")
+        self._code_stream(p, code_r, t, QColor(255, 255, 255), QColor(196, 181, 253), 55)
         self._meters(p, QRectF(left_w + 10, body_bot - 86, w - left_w - 34, 80))
         self._spectrum(p, QRectF(24, h - spec_h - 16, w - 48, spec_h), "INPUT SPECTRUM (SUM)  40Hz — 16kHz")
 
@@ -492,14 +602,27 @@ class MixHud(QWidget):
         p.fillRect(QRectF(0, sy - 60, w, 64), sg)
         p.setPen(QPen(QColor(0, 229, 255, 90), 1))
         p.drawLine(QPointF(0, sy + 4), QPointF(w, sy + 4))
+        self._code_rain(p, HOLO, t)
 
         # screen corner brackets
         self._brackets(p, QRectF(8, 8, w - 16, h - 16), 28, QColor(0, 229, 255, 160), 2)
 
-        # header bar
+        # header bar with periodic RGB-split glitch
         p.setFont(QFont("Bahnschrift", 15, QFont.Weight.DemiBold))
+        title = "X32 AUTOMIX  //  MIX CORE"
+        glitch = (t % 2.7) < 0.18
+        if glitch:
+            j = int(t * 60) % 5 - 2
+            p.setPen(QColor(255, 40, 80, 200))
+            p.drawText(28 + 3 + j, 38, title)
+            p.setPen(QColor(40, 255, 200, 200))
+            p.drawText(28 - 3 - j, 38 + 1, title)
+            for k in range(4):  # torn scanline slices
+                yy = (int(t * 997) * (k + 3)) % h
+                p.fillRect(QRectF(0, yy, w, 2 + k), QColor(0, 229, 255, 40))
         p.setPen(HOLO)
-        p.drawText(28, 38, "X32 AUTOMIX  //  MIX CORE")
+        p.drawText(28, 38, title)
+        self._oscilloscope(p, QRectF(420, 14, max(0, w - 640), 40), t)
         blink = int(t * 2) % 2
         p.setBrush(HOLO_HOT if blink else QColor(255, 60, 90, 60))
         p.setPen(Qt.PenStyle.NoPen)
@@ -521,9 +644,37 @@ class MixHud(QWidget):
         left_w = int(w * 0.42)
         self._holo_core(p, QRectF(16, body_top, left_w - 16, body_bot - body_top - 62), t)
         self._holo_stages(p, QRectF(28, body_bot - 50, left_w - 28, 38), t)
-        self._holo_telemetry(p, QRectF(left_w + 14, body_top + 10, w - left_w - 42, body_bot - body_top - 112))
+        right_w = w - left_w - 42
+        tel_w = right_w * 0.6
+        tel_h = body_bot - body_top - 112
+        self._holo_telemetry(p, QRectF(left_w + 14, body_top + 10, tel_w - 10, tel_h))
+        code_r = QRectF(left_w + 14 + tel_w, body_top + 10, right_w - tel_w, tel_h)
+        self._holo_frame(p, code_r, "DSP KERNEL // STREAM")
+        self._code_stream(p, code_r, t, QColor(235, 252, 255), QColor(0, 200, 230), 80)
         self._holo_meters(p, QRectF(left_w + 14, body_bot - 88, w - left_w - 42, 82))
         self._holo_spectrum(p, QRectF(28, h - spec_h - 18, w - 56, spec_h))
+
+    def _oscilloscope(self, p: QPainter, r: QRectF, t: float):
+        """Header scope: a waveform synthesized from the live spectrum bands."""
+        if r.width() < 60:
+            return
+        p.setPen(QPen(QColor(0, 229, 255, 40), 1))
+        p.drawRect(r)
+        p.drawLine(QPointF(r.left(), r.center().y()), QPointF(r.right(), r.center().y()))
+        amps = np.clip((self.bands[::6] + 80) / 74, 0, 1)
+        n = int(r.width() // 3)
+        xs = np.linspace(0, 1, n)
+        y = np.zeros(n)
+        for i, a in enumerate(amps):
+            y += a * np.sin(2 * np.pi * (xs * (2 + i * 3) + t * (1.5 + i * 0.7)))
+        y /= max(len(amps), 1)
+        pts = [QPointF(r.left() + xs[i] * r.width(), r.center().y() - y[i] * r.height() * 0.9) for i in range(n)]
+        for wdt, a in ((5, 40), (1.4, 230)):
+            p.setPen(QPen(QColor(0, 229, 255, a), wdt))
+            p.drawPolyline(QPolygonF(pts))
+        p.setFont(QFont("Consolas", 7))
+        p.setPen(QColor(0, 229, 255, 140))
+        p.drawText(QPointF(r.left() + 4, r.top() + 10), "SCOPE  MASTER L+R")
 
     @staticmethod
     def _brackets(p: QPainter, r: QRectF, n: float, col: QColor, width: float):
@@ -625,6 +776,19 @@ class MixHud(QWidget):
         for k, (rr, spd, n, span) in enumerate(((0.9, -50, 3, 60), (0.74, 80, 5, 28), (0.42, -140, 8, 14))):
             for j in range(n):
                 self._holo_arc(p, sq(rad * rr), t * spd + j * 360 / n, span, HOLO_DIM, 2 if k else 3)
+
+        # orbiting particles on three tilted ellipses
+        p.setPen(Qt.PenStyle.NoPen)
+        for k, (tilt, spd, cnt) in enumerate(((20, 0.9, 10), (-35, -0.6, 8), (70, 1.3, 6))):
+            ca, sa = math.cos(math.radians(tilt)), math.sin(math.radians(tilt))
+            for j in range(cnt):
+                a = t * spd + j * 2 * math.pi / cnt
+                ex, ey = math.cos(a) * rad * 0.95, math.sin(a) * rad * 0.35
+                px, py = c.x() + ex * ca - ey * sa, c.y() + ex * sa + ey * ca
+                front = math.sin(a) > 0
+                p.setBrush(QColor(235, 252, 255, 230) if front else QColor(0, 229, 255, 90))
+                p.drawEllipse(QPointF(px, py), 2.6 if front else 1.6, 2.6 if front else 1.6)
+        p.setBrush(Qt.BrushStyle.NoBrush)
 
         # level-reactive hexagon: radius follows overall output level
         lv = max(self.shown_lv.values(), default=-90.0)
