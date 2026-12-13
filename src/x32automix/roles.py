@@ -1,0 +1,166 @@
+"""Per-role mixing presets.
+
+Every value here is a *starting point* chosen from common live/studio mixing
+practice. The engine adapts thresholds and corrective EQ to the measured
+signal; these presets only define the intent for each role.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class EqBand:
+    kind: str  # "peak" | "lowshelf" | "highshelf"
+    freq: float
+    gain_db: float
+    q: float = 1.0
+
+
+@dataclass(frozen=True)
+class RolePreset:
+    key: str
+    label: str  # Korean label shown in the GUI
+    hpf_hz: float | None = 80.0
+    lpf_hz: float | None = None
+    eq: tuple[EqBand, ...] = ()
+    # Compressor: threshold is placed `comp_depth_db` below the loud (95th
+    # percentile) short-term level of the track, so the loud parts get
+    # roughly comp_depth_db * (1 - 1/ratio) dB of gain reduction.
+    comp_ratio: float = 3.0
+    comp_depth_db: float = 6.0
+    comp_attack_ms: float = 10.0
+    comp_release_ms: float = 120.0
+    gate: bool = False
+    # Target loudness relative to the lead vocal (LU). 0 = as loud as vocal.
+    target_lu: float = -8.0
+    # When several tracks share a role, each one is lowered by
+    # 10*log10(n) * share_factor so the group sums to about the same level.
+    share_factor: float = 1.0
+    pan: float = 0.0  # -1 (L) .. +1 (R)
+    spread: float = 0.0  # when several tracks share the role, spread them +-spread
+    reverb_send_db: float | None = None  # None = no reverb send
+    adaptive_eq: bool = True
+
+
+ROLES: dict[str, RolePreset] = {}
+
+
+def _add(p: RolePreset) -> None:
+    ROLES[p.key] = p
+
+
+_add(RolePreset("lead_vocal", "리드 보컬", hpf_hz=90,
+                eq=(EqBand("peak", 300, -2.0, 1.2), EqBand("peak", 3200, 2.0, 1.0),
+                    EqBand("highshelf", 10000, 2.0, 0.7)),
+                comp_ratio=3.5, comp_depth_db=9, comp_attack_ms=5, comp_release_ms=120,
+                target_lu=0.0, share_factor=0.5, spread=0.0, reverb_send_db=-14))
+_add(RolePreset("backing_vocal", "코러스/백보컬", hpf_hz=120,
+                eq=(EqBand("peak", 300, -3.0, 1.0), EqBand("highshelf", 9000, 2.0, 0.7)),
+                comp_ratio=4.0, comp_depth_db=9, comp_attack_ms=5, comp_release_ms=120,
+                target_lu=-5.0, spread=0.5, reverb_send_db=-11))
+_add(RolePreset("speech", "말씀/스피치(MC)", hpf_hz=100,
+                eq=(EqBand("peak", 250, -2.0, 1.0), EqBand("peak", 3000, 1.5, 1.0)),
+                comp_ratio=3.0, comp_depth_db=10, comp_attack_ms=8, comp_release_ms=150,
+                target_lu=0.0, share_factor=0.5, reverb_send_db=None))
+_add(RolePreset("kick", "킥", hpf_hz=35,
+                eq=(EqBand("peak", 60, 2.5, 1.2), EqBand("peak", 380, -4.0, 1.5),
+                    EqBand("peak", 3500, 2.5, 1.2)),
+                comp_ratio=4.0, comp_depth_db=6, comp_attack_ms=15, comp_release_ms=80,
+                target_lu=-4.0, share_factor=0.5, reverb_send_db=None))
+_add(RolePreset("snare", "스네어", hpf_hz=90,
+                eq=(EqBand("peak", 200, 1.5, 1.2), EqBand("peak", 900, -2.0, 2.0),
+                    EqBand("highshelf", 6000, 2.0, 0.7)),
+                comp_ratio=4.0, comp_depth_db=6, comp_attack_ms=8, comp_release_ms=90,
+                target_lu=-5.0, share_factor=0.5, reverb_send_db=-16))
+_add(RolePreset("hihat", "하이햇", hpf_hz=300,
+                eq=(EqBand("peak", 900, -2.0, 1.0),),
+                comp_ratio=2.0, comp_depth_db=4, target_lu=-16.0, pan=0.35))
+_add(RolePreset("tom", "탐", hpf_hz=60,
+                eq=(EqBand("peak", 400, -4.0, 1.5), EqBand("peak", 4000, 2.0, 1.2)),
+                comp_ratio=3.0, comp_depth_db=5, comp_attack_ms=10, comp_release_ms=100,
+                gate=True, target_lu=-7.0, share_factor=0.0, spread=0.6, reverb_send_db=-18))
+_add(RolePreset("overhead", "오버헤드", hpf_hz=150,
+                eq=(EqBand("peak", 400, -2.0, 1.0), EqBand("highshelf", 9000, 1.5, 0.7)),
+                comp_ratio=2.0, comp_depth_db=4, comp_attack_ms=20, comp_release_ms=150,
+                target_lu=-11.0, spread=0.8, reverb_send_db=-20))
+_add(RolePreset("room", "룸/앰비언스", hpf_hz=80,
+                comp_ratio=2.0, comp_depth_db=4, target_lu=-18.0, spread=0.9,
+                adaptive_eq=False))
+_add(RolePreset("bass", "베이스", hpf_hz=35, lpf_hz=8000,
+                eq=(EqBand("peak", 80, 1.5, 1.0), EqBand("peak", 250, -2.5, 1.2),
+                    EqBand("peak", 800, 1.5, 1.0)),
+                comp_ratio=4.0, comp_depth_db=8, comp_attack_ms=20, comp_release_ms=150,
+                target_lu=-5.0, share_factor=0.5, reverb_send_db=None))
+_add(RolePreset("electric_guitar", "일렉기타", hpf_hz=100, lpf_hz=11000,
+                eq=(EqBand("peak", 350, -2.0, 1.0), EqBand("peak", 2500, 1.0, 1.0)),
+                comp_ratio=2.0, comp_depth_db=4, target_lu=-8.0, spread=0.7,
+                reverb_send_db=-20))
+_add(RolePreset("acoustic_guitar", "어쿠스틱기타", hpf_hz=110,
+                eq=(EqBand("peak", 250, -3.0, 1.0), EqBand("highshelf", 8000, 2.0, 0.7)),
+                comp_ratio=3.0, comp_depth_db=6, target_lu=-8.0, spread=0.5,
+                reverb_send_db=-18))
+_add(RolePreset("keys", "건반/피아노", hpf_hz=60,
+                eq=(EqBand("peak", 300, -1.5, 1.0), EqBand("highshelf", 8000, 1.0, 0.7)),
+                comp_ratio=2.0, comp_depth_db=4, target_lu=-8.0, spread=0.8,
+                reverb_send_db=-18))
+_add(RolePreset("synth", "신스/패드", hpf_hz=80,
+                eq=(EqBand("peak", 300, -1.5, 1.0),),
+                comp_ratio=2.0, comp_depth_db=3, target_lu=-11.0, spread=0.8,
+                reverb_send_db=-22))
+_add(RolePreset("brass", "관악/브라스", hpf_hz=120,
+                eq=(EqBand("peak", 400, -1.5, 1.0), EqBand("peak", 2500, 1.0, 1.0)),
+                comp_ratio=2.5, comp_depth_db=5, target_lu=-9.0, spread=0.5,
+                reverb_send_db=-16))
+_add(RolePreset("strings", "현악", hpf_hz=100,
+                eq=(EqBand("peak", 300, -1.5, 1.0),),
+                comp_ratio=2.0, comp_depth_db=3, target_lu=-10.0, spread=0.6,
+                reverb_send_db=-14))
+_add(RolePreset("percussion", "퍼커션", hpf_hz=150,
+                comp_ratio=2.5, comp_depth_db=4, comp_attack_ms=10, target_lu=-13.0,
+                pan=-0.3, spread=0.5, reverb_send_db=-18))
+_add(RolePreset("other", "기타(일반)", hpf_hz=80,
+                comp_ratio=2.0, comp_depth_db=4, target_lu=-10.0, spread=0.5,
+                reverb_send_db=-20))
+_add(RolePreset("unused", "사용 안 함", hpf_hz=None, adaptive_eq=False))
+
+ROLE_KEYS = list(ROLES.keys())
+LABEL_TO_KEY = {p.label: p.key for p in ROLES.values()}
+
+
+# Keyword table used to guess roles from file / channel names.
+_GUESS = [
+    ("backing_vocal", ["bv", "bgv", "back", "cho", "chor", "코러스", "백보컬", "찬양대", "성가대", "choir"]),
+    ("lead_vocal", ["lead", "vox", "vocal", "vo", "보컬", "싱어", "인도"]),
+    ("speech", ["speech", "mc", "pastor", "talk", "sermon", "설교", "말씀", "사회", "목사", "강의"]),
+    ("kick", ["kick", "kik", "bd", "bassdrum", "킥"]),
+    ("snare", ["snare", "snr", "sn", "스네어"]),
+    ("hihat", ["hihat", "hi-hat", "hh", "hat", "하이햇"]),
+    ("tom", ["tom", "floor", "ft", "탐", "플로어"]),
+    ("overhead", ["oh", "overhead", "cym", "오버헤드", "심벌"]),
+    ("room", ["room", "amb", "crowd", "aud", "룸", "앰비"]),
+    ("bass", ["bass", "bs", "bgt", "베이스"]),
+    ("acoustic_guitar", ["ac", "acou", "agt", "통기타", "어쿠스틱"]),
+    ("electric_guitar", ["gtr", "guitar", "egt", "eg", "일렉", "기타"]),
+    ("keys", ["key", "keys", "piano", "pno", "pf", "rhodes", "organ", "건반", "피아노", "오르간"]),
+    ("synth", ["synth", "pad", "syn", "신스", "패드"]),
+    ("brass", ["sax", "tp", "trumpet", "tb", "trombone", "brass", "horn", "flute", "fl", "색소폰", "트럼펫", "관악"]),
+    ("strings", ["vn", "violin", "vc", "cello", "viola", "string", "바이올린", "첼로", "현악"]),
+    ("percussion", ["perc", "conga", "cajon", "shaker", "퍼커션", "카혼", "젬베"]),
+]
+
+
+def guess_role(name: str) -> str:
+    """Guess a role key from a track name. Returns "other" when unsure."""
+    import re
+
+    low = name.lower()
+    tokens = set(re.split(r"[^0-9a-z가-힣]+", low))
+    for key, words in _GUESS:
+        for w in words:
+            if len(w) <= 3 and w.isascii():
+                if w in tokens:
+                    return key
+            elif w in low:
+                return key
+    return "other"

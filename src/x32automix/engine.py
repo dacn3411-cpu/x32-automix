@@ -1,0 +1,551 @@
+"""Analysis -> plan -> render pipeline.
+
+Pass 1 (analyze): read every track once; measure peak, gated loudness,
+    short-term level distribution and long-term spectrum.
+Plan: turn the role preset + measurements into concrete settings per track
+    (HPF/LPF, fixed + corrective EQ, gate, compressor threshold, pan, reverb).
+Pass 2 (balance): run every channel strip and measure its *processed*
+    loudness, so faders can be set to each role's target balance.
+Pass 3 (mix): run strips again, apply faders/pan, sum + reverb -> temp file.
+Pass 4 (master): glue compressor, gain to target LUFS, look-ahead limiter.
+
+Re-running the strips (pass 2 and 3) costs CPU but keeps memory flat and
+needs no per-track temp files, so long multitrack shows fit on any laptop.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import tempfile
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+import soundfile as sf
+from scipy import signal
+
+from . import dsp
+from .roles import ROLES, EqBand, RolePreset, guess_role
+from .sources import MultiReader, Stream
+
+BLOCK = 1 << 16
+ANCHOR_LUFS = -20.0  # absolute level the lead vocal is balanced to before mastering
+ProgressFn = Callable[[float, str], None]
+
+
+class Cancelled(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ data model
+
+@dataclass
+class TrackStats:
+    peak_db: float = -math.inf
+    loudness: float = -math.inf
+    loud_db: float = -math.inf  # 95th percentile short-term level (active parts)
+    noise_db: float = -math.inf  # 10th percentile short-term level
+    active_ratio: float = 0.0
+    band_freqs: list[float] = field(default_factory=list)
+    band_db: list[float] = field(default_factory=list)
+
+
+@dataclass
+class Track:
+    name: str
+    stream: int
+    channel: int
+    role: str = "other"
+    gain_db: float = 0.0  # user trim on top of the automatic fader
+    pan: float | None = None  # None = automatic
+    stats: TrackStats | None = None
+
+    @property
+    def key(self) -> str:
+        return f"{self.stream}:{self.channel}"
+
+
+@dataclass
+class StripPlan:
+    hpf_hz: float | None
+    lpf_hz: float | None
+    eq: list[EqBand]
+    corrective_eq: list[EqBand]
+    gate_thr_db: float | None
+    comp_thr_db: float | None
+    comp_ratio: float
+    comp_attack_ms: float
+    comp_release_ms: float
+    pan: float
+    reverb_send_db: float | None
+    fader_db: float = 0.0
+    processed_lufs: float = -math.inf
+
+
+@dataclass
+class MixSettings:
+    target_lufs: float = -14.0
+    ceiling_db: float = -1.0
+    reverb: bool = True
+    reverb_db: float = 0.0  # overall reverb return trim
+    glue: bool = True
+    start_s: float = 0.0
+    duration_s: float | None = None
+    fmt: str = "wav24"  # wav24 | wav16 | flac
+    export_stems: bool = False
+
+
+class Project:
+    def __init__(self, streams: list[Stream]):
+        self.streams = streams
+        self.fs = streams[0].samplerate
+        self.frames = max(s.frames for s in streams)
+        self.tracks: list[Track] = []
+        for si, s in enumerate(streams):
+            for c in range(s.channels):
+                if s.is_xlive:
+                    name = f"Ch {c + 1:02d}"
+                elif s.channels == 1:
+                    name = s.files[0].stem
+                elif s.channels == 2:
+                    name = f"{s.files[0].stem} {'LR'[c]}"
+                else:
+                    name = f"{s.files[0].stem} {c + 1}"
+                t = Track(name, si, c, guess_role(name) if not s.is_xlive else "other")
+                if s.channels == 2 and not s.is_xlive:
+                    t.pan = -0.9 if c == 0 else 0.9
+                self.tracks.append(t)
+        self.analyzed = False
+
+    @property
+    def duration_s(self) -> float:
+        return self.frames / self.fs
+
+    # ---------------------------------------------------------------- templates
+    def to_template(self) -> dict:
+        return {"version": 1, "tracks": [
+            {"key": t.key, "name": t.name, "role": t.role, "gain_db": t.gain_db, "pan": t.pan}
+            for t in self.tracks]}
+
+    def apply_template(self, tpl: dict) -> int:
+        by_key = {d["key"]: d for d in tpl.get("tracks", [])}
+        n = 0
+        for t in self.tracks:
+            d = by_key.get(t.key)
+            if d:
+                t.name = d.get("name", t.name)
+                if d.get("role") in ROLES:
+                    t.role = d["role"]
+                t.gain_db = float(d.get("gain_db", 0.0))
+                t.pan = d.get("pan")
+                n += 1
+        return n
+
+
+def _check(cancel: threading.Event | None):
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+
+
+def _range(project: Project, settings: MixSettings | None):
+    if settings is None:
+        return 0, project.frames
+    start = int(max(settings.start_s, 0) * project.fs)
+    start = min(start, project.frames)
+    end = project.frames if settings.duration_s is None else min(
+        project.frames, start + int(settings.duration_s * project.fs))
+    return start, end
+
+
+# ------------------------------------------------------------------ pass 1
+
+THIRD_OCT = np.array([25 * 2 ** (i / 3) for i in range(30)])  # 25 Hz .. ~12.7 kHz
+
+
+def band_levels(freqs: np.ndarray, psd: np.ndarray) -> list[float]:
+    """Average a PSD into 1/3-octave bands (dB). Empty bands borrow the nearest bin."""
+    out = []
+    for fc in THIRD_OCT:
+        sel = (freqs >= fc * 2 ** (-1 / 6)) & (freqs < fc * 2 ** (1 / 6))
+        v = float(np.mean(psd[sel])) if sel.any() else float(psd[np.argmin(np.abs(freqs - fc))])
+        out.append(10 * math.log10(max(v, 1e-20)))
+    return out
+
+
+def analyze(project: Project, progress: ProgressFn | None = None,
+            cancel: threading.Event | None = None) -> None:
+    fs = project.fs
+    nt = len(project.tracks)
+    peaks = np.zeros(nt)
+    meters = [dsp.LoudnessMeter(fs) for _ in range(nt)]
+    st_len = int(fs * 0.05)
+    st_levels: list[list[np.ndarray]] = [[] for _ in range(nt)]
+    nper = 4096
+    psd_acc = np.zeros((nper // 2 + 1, nt))
+    remainder = [np.zeros(0, dtype=np.float32) for _ in range(nt)]
+    done = 0
+    t0 = time.time()
+    with MultiReader(project.streams) as rd:
+        while done < project.frames:
+            _check(cancel)
+            n = min(BLOCK, project.frames - done)
+            blocks = rd.read(n)
+            for ti, t in enumerate(project.tracks):
+                x = blocks[t.stream][:, t.channel]
+                peaks[ti] = max(peaks[ti], float(np.max(np.abs(x))) if len(x) else 0.0)
+                meters[ti].add(x.astype(np.float64))
+                xx = np.concatenate([remainder[ti], x])
+                m = len(xx) // st_len
+                if m:
+                    ms = np.mean(xx[: m * st_len].reshape(m, st_len).astype(np.float64) ** 2, axis=1)
+                    st_levels[ti].append(10 * np.log10(np.maximum(ms, 1e-12)) + 3.01)
+                remainder[ti] = xx[m * st_len:]
+            if n >= nper and (done // BLOCK) % 2 == 0:  # every other block is plenty for a long-term spectrum
+                _, p = signal.welch(np.stack([blocks[t.stream][:, t.channel] for t in project.tracks], axis=1),
+                                    fs=fs, nperseg=nper, axis=0, detrend=False)
+                psd_acc += p * n
+            done += n
+            if progress:
+                progress(done / project.frames, f"분석 중… {done / fs:,.0f}/{project.frames / fs:,.0f}초"
+                         f" ({time.time() - t0:.0f}s)")
+    freqs = np.fft.rfftfreq(nper, 1 / fs)
+    for ti, t in enumerate(project.tracks):
+        lv = np.concatenate(st_levels[ti]) if st_levels[ti] else np.array([-120.0])
+        s = TrackStats()
+        s.peak_db = float(dsp.lin_to_db(peaks[ti]))
+        s.loudness = float(meters[ti].integrated())
+        s.noise_db = float(np.percentile(lv, 10))
+        active = lv[lv > max(s.noise_db + 10, -70)]
+        s.active_ratio = float(len(active) / max(len(lv), 1))
+        s.loud_db = float(np.percentile(active, 95)) if len(active) else float(np.max(lv))
+        s.band_freqs = THIRD_OCT.tolist()
+        s.band_db = band_levels(freqs, psd_acc[:, ti])
+        t.stats = s
+        # A channel that never rises above -60 dBFS is almost certainly unused.
+        if s.peak_db < -60 or s.loudness < -70:
+            t.role = "unused"
+    project.analyzed = True
+
+
+# ------------------------------------------------------------------ plan
+
+def corrective_eq(stats: TrackStats, preset: RolePreset, max_cuts: int = 3) -> list[EqBand]:
+    """Find narrow resonances that stick out of the track's own smoothed spectrum.
+
+    Only cuts, never boosts: boosting what is missing from a live mic usually
+    just raises bleed and noise.
+    """
+    if not preset.adaptive_eq or not stats.band_db:
+        return []
+    f = np.asarray(stats.band_freqs)
+    d = np.asarray(stats.band_db)
+    # 1-octave (+-3 bands) median smoothing as the "expected" curve
+    sm = np.array([np.median(d[max(0, i - 3): i + 4]) for i in range(len(d))])
+    excess = d - sm
+    lo = max((preset.hpf_hz or 40) * 1.5, 60)
+    hi = min(preset.lpf_hz or 12000, 12000)
+    cand = [i for i in range(len(f)) if lo <= f[i] <= hi and excess[i] > 3.0
+            and d[i] > np.max(d) - 45]  # ignore bands that are basically empty
+    cand.sort(key=lambda i: -excess[i])
+    cuts: list[EqBand] = []
+    used: list[int] = []
+    for i in cand:
+        if any(abs(i - u) <= 1 for u in used):
+            continue
+        gain = -min(6.0, 0.7 * (excess[i] - 1.0))
+        cuts.append(EqBand("peak", float(f[i]), round(gain, 1), 4.3))
+        used.append(i)
+        if len(cuts) >= max_cuts:
+            break
+    return cuts
+
+
+def plan(project: Project) -> dict[str, StripPlan]:
+    if not project.analyzed:
+        raise RuntimeError("analyze() first")
+    plans: dict[str, StripPlan] = {}
+    groups: dict[str, list[Track]] = {}
+    for t in project.tracks:
+        if t.role != "unused":
+            groups.setdefault(t.role, []).append(t)
+    for role, tracks in groups.items():
+        pr = ROLES[role]
+        n = len(tracks)
+        positions = np.linspace(-pr.spread, pr.spread, n) if n > 1 and pr.spread > 0 else np.zeros(n)
+        for t, pos in zip(tracks, positions):
+            st = t.stats or TrackStats()
+            gate_thr = None
+            if pr.gate and st.loud_db - st.noise_db > 12:
+                gate_thr = st.noise_db + 0.5 * (st.loud_db - st.noise_db)
+            comp_thr = st.loud_db - pr.comp_depth_db if np.isfinite(st.loud_db) else None
+            pan = t.pan if t.pan is not None else float(np.clip(pr.pan + pos, -1, 1))
+            plans[t.key] = StripPlan(
+                hpf_hz=pr.hpf_hz, lpf_hz=pr.lpf_hz, eq=list(pr.eq),
+                corrective_eq=corrective_eq(st, pr), gate_thr_db=gate_thr,
+                comp_thr_db=comp_thr, comp_ratio=pr.comp_ratio,
+                comp_attack_ms=pr.comp_attack_ms, comp_release_ms=pr.comp_release_ms,
+                pan=pan, reverb_send_db=pr.reverb_send_db)
+    return plans
+
+
+class Strip:
+    """A channel strip built from a StripPlan: HPF/LPF -> EQ -> gate -> comp."""
+
+    def __init__(self, p: StripPlan, fs: float):
+        sos = []
+        if p.hpf_hz:
+            q = (0.5412, 1.3066)  # 4th-order Butterworth (24 dB/oct) as two biquads
+            sos += [dsp.biquad("highpass", fs, p.hpf_hz, q=qq) for qq in q]
+        if p.lpf_hz:
+            sos += [dsp.biquad("lowpass", fs, p.lpf_hz, q=0.707)]
+        for b in list(p.eq) + list(p.corrective_eq):
+            sos.append(dsp.biquad(b.kind, fs, b.freq, b.gain_db, b.q))
+        self.filt = dsp.SosFilter(np.array(sos) if sos else np.zeros((0, 6)))
+        self.gate = dsp.Gate(fs, p.gate_thr_db) if p.gate_thr_db is not None else None
+        self.comp = (dsp.Compressor(fs, p.comp_thr_db, p.comp_ratio, p.comp_attack_ms, p.comp_release_ms)
+                     if p.comp_thr_db is not None and p.comp_ratio > 1 else None)
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        y = self.filt(x.astype(np.float64))
+        if self.gate:
+            y = self.gate(y)
+        if self.comp:
+            y = self.comp(y)
+        return y
+
+
+# ------------------------------------------------------------------ render
+
+def _role_count(project: Project) -> dict[str, int]:
+    c: dict[str, int] = {}
+    for t in project.tracks:
+        c[t.role] = c.get(t.role, 0) + 1
+    return c
+
+
+def _subtype(fmt: str) -> tuple[str, str]:
+    return {"wav24": ("WAV", "PCM_24"), "wav16": ("WAV", "PCM_16"), "flac": ("FLAC", "PCM_24")}[fmt]
+
+
+def render(project: Project, settings: MixSettings, out_path: str | Path,
+           progress: ProgressFn | None = None, cancel: threading.Event | None = None) -> dict:
+    out_path = Path(out_path)
+    fs = project.fs
+    plans = plan(project)
+    active = [t for t in project.tracks if t.key in plans]
+    if not active:
+        raise RuntimeError("믹스할 트랙이 없습니다. 최소 한 트랙의 역할을 지정하세요.")
+    start, end = _range(project, settings)
+    total = end - start
+    if total <= 0:
+        raise RuntimeError("렌더 구간이 비어 있습니다.")
+    prog = progress or (lambda f, m: None)
+    counts = _role_count(project)
+
+    # ---- pass 2: processed loudness per strip
+    strips = {t.key: Strip(plans[t.key], fs) for t in active}
+    meters = {t.key: dsp.LoudnessMeter(fs) for t in active}
+    done = 0
+    with MultiReader(project.streams, start) as rd:
+        while done < total:
+            _check(cancel)
+            n = min(BLOCK, total - done)
+            blocks = rd.read(n)
+            for t in active:
+                meters[t.key].add(strips[t.key](blocks[t.stream][:, t.channel]))
+            done += n
+            prog(0.4 * done / total, f"채널 처리/레벨 측정 {done / fs:,.0f}/{total / fs:,.0f}초")
+    for t in active:
+        p = plans[t.key]
+        pr = ROLES[t.role]
+        p.processed_lufs = meters[t.key].integrated()
+        share = 10 * math.log10(counts[t.role]) * pr.share_factor if counts[t.role] > 1 else 0.0
+        if np.isfinite(p.processed_lufs):
+            p.fader_db = ANCHOR_LUFS + pr.target_lu - share - p.processed_lufs + t.gain_db
+        else:
+            p.fader_db = -math.inf
+        p.fader_db = float(min(p.fader_db, 24.0))  # sanity cap
+
+    # ---- pass 3: mix to temp
+    strips = {t.key: Strip(plans[t.key], fs) for t in active}
+    ir = dsp.make_reverb_ir(fs)
+    verb = dsp.ConvolutionReverb(ir) if settings.reverb else None
+    verb_gain = float(dsp.db_to_lin(settings.reverb_db))
+    tmpdir = Path(tempfile.mkdtemp(prefix="x32automix_"))
+    tmp = tmpdir / "premaster.wav"
+    stem_files = {}
+    stem_dir = None
+    if settings.export_stems:
+        stem_dir = out_path.with_suffix("").parent / (out_path.stem + "_stems")
+        stem_dir.mkdir(parents=True, exist_ok=True)
+    mix_meter = dsp.LoudnessMeter(fs, 2)
+    st_len = int(fs * 0.05)
+    mix_levels = []
+    try:
+        for t in active:
+            if stem_dir is not None:
+                safe = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in t.name).strip() or t.key
+                stem_files[t.key] = sf.SoundFile(str(stem_dir / f"{t.channel + 1:02d}_{safe}.wav"), "w",
+                                                 fs, 1, "PCM_24")
+        with sf.SoundFile(str(tmp), "w", fs, 2, "FLOAT") as tf, MultiReader(project.streams, start) as rd:
+            done = 0
+            while done < total:
+                _check(cancel)
+                n = min(BLOCK, total - done)
+                blocks = rd.read(n)
+                mix = np.zeros((n, 2))
+                send = np.zeros(n)
+                for t in active:
+                    p = plans[t.key]
+                    if not np.isfinite(p.fader_db):
+                        continue
+                    y = strips[t.key](blocks[t.stream][:, t.channel]) * dsp.db_to_lin(p.fader_db)
+                    if t.key in stem_files:
+                        stem_files[t.key].write(np.clip(y, -1, 1))
+                    gl, gr = dsp.pan_gains(p.pan)
+                    mix[:, 0] += y * gl
+                    mix[:, 1] += y * gr
+                    if verb is not None and p.reverb_send_db is not None:
+                        send += y * dsp.db_to_lin(p.reverb_send_db)
+                if verb is not None:
+                    mix += verb(send) * verb_gain
+                tf.write(mix.astype(np.float32))
+                mix_meter.add(mix)
+                m = n // st_len
+                if m:
+                    ms = np.mean(np.max(mix[: m * st_len] ** 2, axis=1).reshape(m, st_len), axis=1)
+                    mix_levels.append(10 * np.log10(np.maximum(ms, 1e-12)) + 3.01)
+                done += n
+                prog(0.4 + 0.4 * done / total, f"믹스 합산 {done / fs:,.0f}/{total / fs:,.0f}초")
+        for f in stem_files.values():
+            f.close()
+        pre_lufs = mix_meter.integrated()
+        lv = np.concatenate(mix_levels) if mix_levels else np.array([-60.0])
+        glue_thr = float(np.percentile(lv[lv > np.max(lv) - 40], 90)) - 4 if len(lv) else -20
+
+        # ---- pass 4: master (two measuring iterations, then the real write)
+        gain_db = settings.target_lufs - pre_lufs if np.isfinite(pre_lufs) else 0.0
+        fmt, sub = _subtype(settings.fmt)
+        final_lufs = None
+        for it in range(3):
+            write = it == 2
+            meter = dsp.LoudnessMeter(fs, 2)
+            glue = dsp.Compressor(fs, glue_thr, 2.0, 30, 250, knee_db=6) if settings.glue else None
+            lim = dsp.LookaheadLimiter(fs, settings.ceiling_db)
+            g = float(dsp.db_to_lin(gain_db))
+            skip = lim.delay
+            outf = sf.SoundFile(str(out_path), "w", fs, 2, sub, format=fmt) if write else None
+            peak = 0.0
+            try:
+                with sf.SoundFile(str(tmp)) as tf:
+                    pos = 0
+                    while True:
+                        _check(cancel)
+                        x = tf.read(BLOCK, dtype="float64", always_2d=True)
+                        last = len(x) < BLOCK
+                        if glue is not None and len(x):
+                            x = glue(x)
+                        y = lim(x * g) if len(x) else np.zeros((0, 2))
+                        if last:
+                            y = np.concatenate([y, lim.flush()])
+                        if skip:
+                            cut = min(skip, len(y))
+                            y = y[cut:]
+                            skip -= cut
+                        if last:
+                            y = y[: total - pos]
+                        pos += len(y)
+                        meter.add(y)
+                        if len(y):
+                            peak = max(peak, float(np.max(np.abs(y))))
+                        if outf is not None:
+                            outf.write(y)
+                        if last:
+                            break
+                        prog(0.8 + 0.2 * (it + pos / total) / 3, "마스터링 (라우드니스/리미터)")
+            finally:
+                if outf is not None:
+                    outf.close()
+            final_lufs = meter.integrated()
+            if not write and np.isfinite(final_lufs):
+                gain_db += settings.target_lufs - final_lufs
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+
+    report = build_report(project, plans, settings, out_path, final_lufs, float(dsp.lin_to_db(peak)),
+                          gain_db, glue_thr, stem_dir)
+    out_path.with_suffix(".report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2),
+                                                    encoding="utf-8")
+    out_path.with_suffix(".report.txt").write_text(report_text(report), encoding="utf-8")
+    prog(1.0, "완료")
+    return report
+
+
+# ------------------------------------------------------------------ reports
+
+def _r(x, nd=1):
+    return None if x is None or not np.isfinite(x) else round(float(x), nd)
+
+
+def build_report(project, plans, settings, out_path, final_lufs, peak_db, gain_db, glue_thr, stem_dir):
+    tracks = []
+    for t in project.tracks:
+        p = plans.get(t.key)
+        st = t.stats or TrackStats()
+        d = {"key": t.key, "name": t.name, "role": t.role, "role_label": ROLES[t.role].label,
+             "input_peak_db": _r(st.peak_db), "input_lufs": _r(st.loudness)}
+        if p:
+            d.update({
+                "hpf_hz": p.hpf_hz, "lpf_hz": p.lpf_hz,
+                "eq": [asdict(b) for b in p.eq],
+                "corrective_eq": [asdict(b) for b in p.corrective_eq],
+                "gate_threshold_db": _r(p.gate_thr_db),
+                "comp_threshold_db": _r(p.comp_thr_db), "comp_ratio": p.comp_ratio,
+                "comp_attack_ms": p.comp_attack_ms, "comp_release_ms": p.comp_release_ms,
+                "fader_db": _r(p.fader_db), "pan": round(p.pan, 2),
+                "reverb_send_db": p.reverb_send_db if settings.reverb else None,
+            })
+        tracks.append(d)
+    return {
+        "output": str(out_path), "samplerate": project.fs,
+        "start_s": settings.start_s, "duration_s": settings.duration_s,
+        "target_lufs": settings.target_lufs, "result_lufs": _r(final_lufs),
+        "result_peak_db": _r(peak_db, 2), "master_gain_db": _r(gain_db),
+        "glue_threshold_db": _r(glue_thr) if settings.glue else None,
+        "stems_folder": str(stem_dir) if stem_dir else None,
+        "tracks": tracks,
+    }
+
+
+def report_text(r: dict) -> str:
+    L = ["X32 AutoMix 결과 리포트", "=" * 40,
+         f"출력 파일: {r['output']}",
+         f"목표 라우드니스: {r['target_lufs']} LUFS / 결과: {r['result_lufs']} LUFS, 피크 {r['result_peak_db']} dBFS",
+         "", "아래 값은 X32 채널 설정의 참고값입니다(파일 레벨 기준 dBFS).", ""]
+    for t in r["tracks"]:
+        L.append(f"[{t['name']}] 역할: {t['role_label']}  입력 피크 {t['input_peak_db']} dBFS, {t['input_lufs']} LUFS")
+        if "fader_db" not in t:
+            L.append("   - 믹스에서 제외")
+            continue
+        L.append(f"   HPF {t['hpf_hz'] or '끔'} Hz" + (f", LPF {t['lpf_hz']} Hz" if t['lpf_hz'] else ""))
+        for b in t["eq"]:
+            L.append(f"   EQ  {b['kind']:<9} {b['freq']:>7.0f} Hz  {b['gain_db']:+.1f} dB  Q {b['q']}")
+        for b in t["corrective_eq"]:
+            L.append(f"   EQ* {b['kind']:<9} {b['freq']:>7.0f} Hz  {b['gain_db']:+.1f} dB  Q {b['q']}  (자동 공진 보정)")
+        if t["gate_threshold_db"] is not None:
+            L.append(f"   게이트 스레숄드 {t['gate_threshold_db']} dB")
+        if t["comp_threshold_db"] is not None:
+            L.append(f"   컴프 스레숄드 {t['comp_threshold_db']} dB, 비율 {t['comp_ratio']}:1, "
+                     f"어택 {t['comp_attack_ms']} ms, 릴리즈 {t['comp_release_ms']} ms")
+        pan = t["pan"]
+        pan_s = "C" if abs(pan) < 0.01 else (f"L{abs(pan) * 100:.0f}" if pan < 0 else f"R{pan * 100:.0f}")
+        L.append(f"   페이더 {t['fader_db']} dB, 팬 {pan_s}, 리버브 센드 {t['reverb_send_db'] if t['reverb_send_db'] is not None else '없음'}")
+    return "\n".join(L) + "\n"
