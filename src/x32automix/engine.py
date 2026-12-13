@@ -20,7 +20,7 @@ import os
 import tempfile
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -28,7 +28,7 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
-from . import dsp, probe
+from . import dsp, leveling, probe, reference
 from .roles import ROLES, EqBand, RolePreset, guess_role
 from .sources import MultiReader, Stream
 
@@ -110,6 +110,11 @@ class MixSettings:
     export_stems: bool = False
     auto_fix: bool = True  # master switch for alignment / expander / bleed removal
     room: bool = True  # False = leave room/ambience mics out of the mix
+    edrum: bool = False  # electronic drums: no drum mic alignment / drum gate; drum tracks serve as clean bleed refs
+    auto_level: bool = True  # vocal ride (section-aware) + gentle whole-mix section leveler
+    reference: "reference.ReferenceProfile | None" = None  # match tone / width / loudness to this song
+    ref_strength: float = 0.6  # 0..1, how far to go toward the reference
+    ref_loudness: bool = True  # also take the reference's loudness (limited to -16..-9 LUFS)
 
 
 class Project:
@@ -210,7 +215,8 @@ def mute_silent(project: Project) -> int:
 
 
 def analyze(project: Project, progress: ProgressFn | None = None,
-            cancel: threading.Event | None = None, auto_roles: bool = True) -> None:
+            cancel: threading.Event | None = None, auto_roles: bool = True,
+            monitor: Callable[[str, object], None] | None = None) -> None:
     fs = project.fs
     nt = len(project.tracks)
     peaks = np.zeros(nt)
@@ -223,13 +229,20 @@ def analyze(project: Project, progress: ProgressFn | None = None,
     remainder = [np.zeros(0) for _ in range(nt)]
     done = 0
     t0 = time.time()
+    if monitor:
+        monitor("names", {t.key: t.name for t in project.tracks})
     with MultiReader(project.streams) as rd:
         while done < project.frames:
             _check(cancel)
             n = min(BLOCK, project.frames - done)
             blocks = rd.read(n)
+            lv: dict[str, float] = {}
+            summed = np.zeros(n) if monitor else None
             for ti, t in enumerate(project.tracks):
                 x = blocks[t.stream][:, t.channel]
+                if monitor:
+                    lv[t.key] = float(10 * np.log10(np.mean(x * x) + 1e-12)) if len(x) else -120.0
+                    summed[: len(x)] += x
                 peaks[ti] = max(peaks[ti], float(np.max(np.abs(x))) if len(x) else 0.0)
                 meters[ti].add(x)
                 e = float(np.dot(x, x))
@@ -248,6 +261,8 @@ def analyze(project: Project, progress: ProgressFn | None = None,
                                     fs=fs, nperseg=nper, axis=0, detrend=False)
                 psd_acc += p * n
             done += n
+            if monitor:
+                monitor("analyze_block", (lv, summed))
             if progress:
                 progress(done / project.frames, f"분석 중… {done / fs:,.0f}/{project.frames / fs:,.0f}초"
                          f" ({time.time() - t0:.0f}s)")
@@ -330,9 +345,10 @@ def _auto_pans(tracks: list[Track], pr: RolePreset) -> dict[str, float]:
 
 
 EXPANDER_ROLES = probe.VOCAL_ROLES
+LEAD_ROLES = {"lead_vocal", "speech"}
 
 
-def plan(project: Project, auto_fix: bool = True, room: bool = True) -> dict[str, StripPlan]:
+def plan(project: Project, auto_fix: bool = True, room: bool = True, edrum: bool = False) -> dict[str, StripPlan]:
     if not project.analyzed:
         raise RuntimeError("analyze() first")
     plans: dict[str, StripPlan] = {}
@@ -348,7 +364,7 @@ def plan(project: Project, auto_fix: bool = True, room: bool = True) -> dict[str
             corr = hpf_level_correction_db(st, pr.hpf_hz)
             loud, noise = st.loud_db + corr, st.noise_db + corr
             gate_thr = None
-            if pr.gate and loud - noise > 12:
+            if pr.gate and loud - noise > 12 and not (edrum and role in probe.DRUM_ROLES):
                 gate_thr = noise + 0.5 * (loud - noise)
             comp_thr = loud - pr.comp_depth_db if np.isfinite(loud) else None
             # vocal mics: pull the bleed between phrases down (gentle, -10 dB range)
@@ -423,9 +439,9 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     "levels" {key: rms_db}, "block" (stereo mix ndarray, {key: rms_db} or None, stage)."""
     out_path = Path(out_path)
     fs = project.fs
-    plans = plan(project, settings.auto_fix, settings.room)
+    plans = plan(project, settings.auto_fix, settings.room, settings.edrum)
     if settings.auto_fix:
-        probe.refine(project, plans)
+        probe.refine(project, plans, settings.edrum)
     where = {t.key: (t.stream, t.channel) for t in project.tracks}
     active = [t for t in project.tracks if t.key in plans]
     if not active:
@@ -445,6 +461,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     # ---- pass 2: processed loudness per strip
     strips = {t.key: Strip(plans[t.key], fs, where) for t in active}
     meters = {t.key: dsp.LoudnessMeter(fs) for t in active}
+    hop = max(1, int(fs * leveling.HOP_S))
+    frame_pw = {t.key: reference.FrameMeter(hop) for t in active} if settings.auto_level else {}
     done = 0
     with MultiReader(project.streams, start - pre) as rd:
         if pre:
@@ -459,6 +477,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
             for t in active:
                 y = strips[t.key](blocks[t.stream][:, t.channel], blocks)
                 meters[t.key].add(y)
+                if t.key in frame_pw:
+                    frame_pw[t.key].add(y * y)
                 if monitor:
                     lv[t.key] = rms_db(y)
             if monitor:
@@ -483,9 +503,26 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
             p.fader_db = ANCHOR_LUFS + pr.target_lu - share - p.processed_lufs + t.gain_db
         else:
             p.fader_db = -math.inf
+        p.fader_db = float(min(p.fader_db, 24.0))  # sanity cap
     if monitor:
         monitor("faders", {t.key: plans[t.key].fader_db for t in active})
-        p.fader_db = float(min(p.fader_db, 24.0))  # sanity cap
+
+    # ---- vocal ride: per-frame gain keeping each lead voice at its usual distance above the band
+    ride: dict[str, np.ndarray] = {}
+    level_info: dict = {}
+    if settings.auto_level and frame_pw:
+        live = [t for t in active if np.isfinite(plans[t.key].fader_db)]
+        power = {t.key: frame_pw[t.key].result() * 10 ** (plans[t.key].fader_db / 10) for t in live}
+        lead = [t for t in live if t.role in LEAD_ROLES]
+        band = [power[t.key] for t in live if t.role not in LEAD_ROLES]
+        if lead and band:
+            nfr = min(len(v) for v in band)
+            band_p = np.sum([v[:nfr] for v in band], axis=0)
+            for t in lead:
+                curve, info = leveling.vocal_ride_curve(power[t.key], band_p)
+                if info["target_diff_db"] is not None and (info["max_db"] > 0.4 or info["min_db"] < -0.4):
+                    ride[t.key] = curve
+                level_info.setdefault("vocal_ride", {})[t.name] = info
 
     # ---- pass 3: mix to temp
     strips = {t.key: Strip(plans[t.key], fs, where) for t in active}
@@ -502,6 +539,9 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
         stem_dir = out_path.with_suffix("").parent / (out_path.stem + "_stems")
         stem_dir.mkdir(parents=True, exist_ok=True)
     mix_meter = dsp.LoudnessMeter(fs, 2)
+    spec_acc = reference.SpectrumAccumulator(fs) if settings.reference is not None else None
+    width_m = reference.WidthMeter(fs) if settings.reference is not None else None
+    mix_fm = reference.FrameMeter(hop) if (settings.auto_level or settings.reference is not None) else None
     st_len = int(fs * 0.05)
     mix_levels = []
     mix_rem = np.zeros(0)
@@ -511,7 +551,7 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     mid_lp, mid_hp = (dsp.SosFilter(np.array([dsp.biquad(k, fs, MONO_BASS_HZ, q=0.7071)] * 2))
                       for k in ("lowpass", "highpass"))
 
-    def mix_block(blocks, write_stems: bool, levels: dict | None = None) -> np.ndarray:
+    def mix_block(blocks, write_stems: bool, levels: dict | None = None, offset: int = 0) -> np.ndarray:
         n = len(blocks[0])
         mix = np.zeros((n, 2))
         send = np.zeros(n)
@@ -520,6 +560,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
             if not np.isfinite(p.fader_db):
                 continue
             y = strips[t.key](blocks[t.stream][:, t.channel], blocks) * dsp.db_to_lin(p.fader_db)
+            if t.key in ride:
+                y = y * leveling.sample_gain(ride[t.key], offset, n, hop)
             if levels is not None:
                 levels[t.key] = rms_db(y)
             if write_stems and t.key in stem_files:
@@ -550,17 +592,22 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
             with sf.SoundFile(str(tmp), "w", fs, 2, "FLOAT") as tf, \
                     MultiReader(project.streams, start - pre) as rd:
                 if pre:
-                    mix_block(rd.read(pre), False)
+                    mix_block(rd.read(pre), False, None, -pre)
                 done = 0
                 while done < total:
                     _check(cancel)
                     n = min(BLOCK, total - done)
                     lv = {} if monitor else None
-                    mix = mix_block(rd.read(n), True, lv)
+                    mix = mix_block(rd.read(n), True, lv, done)
                     if monitor:
                         monitor("block", (mix, lv, "mix"))
                     tf.write(mix.astype(np.float32))
                     mix_meter.add(mix)
+                    if spec_acc is not None:
+                        spec_acc.add((mix[:, 0] + mix[:, 1]) / 2)
+                        width_m.add(mix)
+                    if mix_fm is not None:
+                        mix_fm.add(np.mean(mix ** 2, axis=1))
                     pw = np.concatenate([mix_rem, np.max(mix ** 2, axis=1)])
                     m = len(pw) // st_len
                     if m:
@@ -576,10 +623,32 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
         lv = np.concatenate(mix_levels) if mix_levels else np.array([-60.0])
         glue_thr = float(np.percentile(lv[lv > np.max(lv) - 40], 90)) - 4 if len(lv) else -20
 
-        # ---- glue compressor once (it runs before the gain, so its output never changes)
+        # ---- post stage (runs once, before the gain): section leveler -> reference EQ/width -> glue compressor
+        mix_frames = mix_fm.result() if mix_fm is not None else np.zeros(0)
+        mcurve = None
+        if settings.auto_level and len(mix_frames):
+            mcurve, minfo = leveling.master_level_curve(mix_frames)
+            if minfo["max_db"] > 0.3 or minfo["min_db"] < -0.3:
+                level_info["master"] = minfo
+            else:
+                mcurve = None
+        match = None
+        if settings.reference is not None and spec_acc is not None:
+            bands = spec_acc.bands_db()
+            if bands is not None:
+                mm = reference.MixMeasure(bands, width_m.ratio_db(), reference.loudness_range(mix_frames))
+                match = reference.plan_match(mm, settings.reference, settings.ref_strength,
+                                             settings.ref_loudness, fs)
+                if match.target_lufs is not None:
+                    settings = replace(settings, target_lufs=match.target_lufs)
         src = tmp
-        if settings.glue:
-            glue = dsp.Compressor(fs, glue_thr, 2.0, 30, 250, knee_db=6)
+        if settings.glue or mcurve is not None or match is not None:
+            prog(0.8, "레벨링 · 레퍼런스 맞춤 · 버스 컴프" if (mcurve is not None or match) else "버스 컴프")
+            glue = dsp.Compressor(fs, glue_thr, match.glue_ratio if match else 2.0, 30, 250,
+                                  knee_db=6) if settings.glue else None
+            eq = dsp.SosFilter(reference.eq_sos(match.eq, fs), 2) if match and match.eq else None
+            width = match.width if match else 1.0
+            post_meter = dsp.LoudnessMeter(fs, 2)
             with sf.SoundFile(str(tmp)) as tf, sf.SoundFile(str(glued), "w", fs, 2, "FLOAT") as gf:
                 pos = 0
                 while True:
@@ -587,14 +656,25 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                     x = tf.read(BLOCK, dtype="float64", always_2d=True)
                     if not len(x):
                         break
-                    gx = glue(x)
+                    if mcurve is not None:
+                        x = x * leveling.sample_gain(mcurve, pos, len(x), hop)[:, None]
+                    if eq is not None:
+                        x = eq(x)
+                    if abs(width - 1.0) > 1e-3:
+                        m_, s_ = (x[:, 0] + x[:, 1]) / 2, (x[:, 0] - x[:, 1]) / 2 * width
+                        x = np.stack([m_ + s_, m_ - s_], axis=1)
+                    gx = glue(x) if glue is not None else x
                     gf.write(gx.astype(np.float32))
+                    post_meter.add(gx)
                     if monitor:
                         monitor("block", (gx, None, "glue"))
                     pos += len(x)
                     prog(0.8 + 0.05 * pos / total, "버스 컴프")
             tmp.unlink(missing_ok=True)
             src = glued
+            post_lufs = post_meter.integrated()
+            if np.isfinite(post_lufs):
+                pre_lufs = post_lufs
 
         # ---- pass 4: master (two measuring iterations, then the real write)
         gain0 = settings.target_lufs - pre_lufs if np.isfinite(pre_lufs) else 0.0
@@ -670,6 +750,14 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
 
     report = build_report(project, plans, settings, out_path, final_lufs, float(dsp.lin_to_db(peak)),
                           gain_db, glue_thr, stem_dir, float(dsp.lin_to_db(tp_peak)), warnings)
+    if level_info:
+        report["auto_level"] = level_info
+    if match is not None and settings.reference is not None:
+        report["reference"] = {"name": settings.reference.name, "source": settings.reference.source,
+                               "lufs": _r(settings.reference.lufs), "strength": settings.ref_strength,
+                               "eq": [asdict(b) for b in match.eq], "width": round(match.width, 2),
+                               "target_lufs": match.target_lufs, "glue_ratio": round(match.glue_ratio, 2),
+                               "notes": match.notes}
     out_path.with_suffix(".report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2),
                                                     encoding="utf-8")
     out_path.with_suffix(".report.txt").write_text(report_text(report), encoding="utf-8")

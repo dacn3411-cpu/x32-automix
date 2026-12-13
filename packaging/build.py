@@ -1,4 +1,5 @@
 """Build the desktop app with PyInstaller (run from the repo root): python packaging/build.py"""
+import importlib.util
 import os
 import subprocess
 import sys
@@ -13,6 +14,7 @@ args = [
     "--paths", str(root / "src"),
     "--collect-submodules", "x32automix",
     "--add-data", f"{png}{os.pathsep}x32automix",
+    *[x for m in ("yt_dlp", "av") if importlib.util.find_spec(m) for x in ("--collect-all", m)],
     "--exclude-module", "matplotlib", "--exclude-module", "PIL", "--exclude-module", "pytest",
     "--exclude-module", "tkinter",
     "--exclude-module", "PySide6.QtWebEngineCore", "--exclude-module", "PySide6.QtWebEngineWidgets",

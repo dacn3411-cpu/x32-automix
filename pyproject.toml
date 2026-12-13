@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "x32automix"
-version = "0.2.1"
+version = "0.2.2"
 description = "Role-based automatic EQ/dynamics/balance mixing for Behringer X32 (X-Live) multitrack recordings"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,6 +13,7 @@ dependencies = ["numpy>=1.24", "scipy>=1.10", "soundfile>=0.12", "PySide6-Essent
 
 [project.optional-dependencies]
 dev = ["pytest>=7", "pyinstaller>=6"]
+reference = ["yt-dlp", "av"]  # YouTube reference links + m4a/webm decoding
 
 [project.scripts]
 x32automix-cli = "x32automix.cli:main"

@@ -24,6 +24,11 @@ def main(argv=None) -> int:
     ap.add_argument("--no-reverb", action="store_true")
     ap.add_argument("--stems", action="store_true")
     ap.add_argument("--no-autofix", action="store_true", help="위상 정렬/보컬 익스팬더/블리드 제거 끄기")
+    ap.add_argument("--edrum", action="store_true", help="전자드럼: 드럼 위상/블리드/게이트 처리 건너뛰기")
+    ap.add_argument("--no-auto-level", action="store_true", help="보컬 라이딩/구간 레벨링 끄기")
+    ap.add_argument("--reference", metavar="URL|파일", help="레퍼런스 곡(유튜브 링크 또는 오디오 파일)처럼 톤/음량 맞추기")
+    ap.add_argument("--ref-strength", type=float, default=0.6, help="레퍼런스 반영 강도 0~1 (기본 0.6)")
+    ap.add_argument("--no-ref-loudness", action="store_true", help="레퍼런스의 음량은 따르지 않기")
     ap.add_argument("--no-autoroles", action="store_true", help="소리로 역할 자동 판별하지 않기")
     ap.add_argument("--format", choices=["wav24", "wav16", "flac"], default="wav24")
     ap.add_argument("--list-roles", action="store_true")
@@ -63,7 +68,17 @@ def main(argv=None) -> int:
         auto = f"  (자동 판별 {t.role_conf * 100:.0f}%)" if t.role_conf is not None else ""
         print(f"{i:3d} {t.name:24s} {ROLES[t.role].label}{auto}")
     st = MixSettings(target_lufs=a.target, start_s=a.start, duration_s=a.duration,
-                     reverb=not a.no_reverb, export_stems=a.stems, fmt=a.format, auto_fix=not a.no_autofix)
+                     reverb=not a.no_reverb, export_stems=a.stems, fmt=a.format, auto_fix=not a.no_autofix,
+                     edrum=a.edrum, auto_level=not a.no_auto_level, ref_strength=a.ref_strength,
+                     ref_loudness=not a.no_ref_loudness)
+    if a.reference:
+        from . import reference
+        try:
+            st.reference = reference.load_reference(a.reference, lambda f, m: print(f"\r레퍼런스 {f * 100:3.0f}% {m}   ", end="", file=sys.stderr))
+        except reference.ReferenceError as e:
+            ap.error(str(e))
+        print(file=sys.stderr)
+        print(f"레퍼런스: {st.reference.summary()}")
     rep = render(proj, st, a.output, lambda f, m: print(f"\r{f * 100:5.1f}% {m}   ", end="", file=sys.stderr))
     print(file=sys.stderr)
     print(f"완료: {a.output}  {rep['result_lufs']} LUFS, 피크 {rep['result_peak_db']} dBFS")

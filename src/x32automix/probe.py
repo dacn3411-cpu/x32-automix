@@ -33,6 +33,9 @@ VOCAL_ROLES = {"lead_vocal", "backing_vocal", "speech"}
 REF_ROLES = ("drums", "bass", "keys", "synth", "strings")
 # roles where two mics on one source are common and must line up
 ALIGN_ROLES = {"kick", "snare", "tom", "bass", "acoustic_guitar", "electric_guitar"}
+DRUM_ROLES = {"kick", "snare", "hihat", "tom", "overhead", "drums", "room"}
+# with electronic drums every drum channel is a clean line-level source
+EDRUM_REF_ROLES = ("drums", "kick", "snare", "hihat", "tom", "overhead", "percussion")
 MAX_LAG_MS = 5.0
 BLEED_NFFT = 4096
 BLEED_MIN_DB = -35.0  # remove a source only if its bleed is at least this loud vs the mic signal
@@ -286,17 +289,22 @@ def loudest_excerpt(project: "Project", key: str) -> np.ndarray:
 
 # ------------------------------------------------------------------ alignment + bleed
 
-def refine(project: "Project", plans: dict[str, "StripPlan"]) -> None:
-    """Fill plan.delay/invert (mic alignment) and plan.debleed for auto-fix tracks."""
+def refine(project: "Project", plans: dict[str, "StripPlan"], edrum: bool = False) -> None:
+    """Fill plan.delay/invert (mic alignment) and plan.debleed for auto-fix tracks.
+
+    edrum: electronic drums have no mics to align, so drum tracks are left alone, and
+    all drum channels together act as one clean reference for bleed removal in vocal mics."""
     tracks = {t.key: t for t in project.tracks if t.key in plans}
     fixable = {k for k, t in tracks.items() if t.auto_fix}
     groups: dict[str, list[str]] = {}
     for k, t in tracks.items():
-        if t.role in ALIGN_ROLES and k in fixable:
+        if t.role in ALIGN_ROLES and k in fixable and not (edrum and t.role in DRUM_ROLES):
             groups.setdefault(t.role, []).append(k)
     groups = {r: ks for r, ks in groups.items() if len(ks) > 1}
     targets = [k for k in fixable if tracks[k].role in VOCAL_ROLES]
     ref_units = {r: [k for k, t in tracks.items() if t.role == r] for r in REF_ROLES}
+    if edrum:
+        ref_units["drums"] = [k for k, t in tracks.items() if t.role in EDRUM_REF_ROLES]
     ref_units = {r: ks for r, ks in ref_units.items() if ks}
     if not groups and not (targets and ref_units):
         return

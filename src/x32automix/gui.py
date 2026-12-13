@@ -561,6 +561,7 @@ def _build_qt_app():
         QRadioButton,
         QScrollArea,
         QScrollBar,
+        QSlider,
         QSizePolicy,
         QSpinBox,
         QStackedWidget,
@@ -1473,8 +1474,49 @@ def _build_qt_app():
             self.chk_autofix.setChecked(True)
             self.chk_stems = QCheckBox("트랙별 스템(Stems)도 함께 저장")
             self.chk_stems.setChecked(False)
-            for chk in (self.chk_glue, self.chk_room, self.chk_autofix, self.chk_stems):
+            self.chk_edrum = QCheckBox("전자드럼 모드 (드럼 위상/블리드/게이트 건너뛰기)")
+            self.chk_edrum.setChecked(False)
+            self.chk_edrum.setToolTip("전자드럼은 마이크 누음이 없으므로 위상 정렬·블리드 제거·톰 게이트를 쓰지 않습니다.")
+            self.chk_autolevel = QCheckBox("자동 레벨링 (보컬이 묻히는 구간 보정)")
+            self.chk_autolevel.setChecked(True)
+            for chk in (self.chk_glue, self.chk_room, self.chk_autofix, self.chk_edrum,
+                        self.chk_autolevel, self.chk_stems):
                 m_l.addWidget(chk)
+
+            # Reference matching (YouTube link or local file)
+            ref_lbl = QLabel("레퍼런스 곡 (유튜브 링크 또는 파일 — 톤/음량을 닮게)")
+            ref_lbl.setObjectName("Muted")
+            m_l.addWidget(ref_lbl)
+            ref_row = QHBoxLayout()
+            ref_row.setSpacing(6)
+            self.ed_ref = QLineEdit("")
+            self.ed_ref.setPlaceholderText("https://youtu.be/…  또는 파일 선택")
+            self.btn_ref_file = QPushButton("파일…")
+            self.btn_ref_go = QPushButton("분석")
+            ref_row.addWidget(self.ed_ref, 1)
+            ref_row.addWidget(self.btn_ref_file)
+            ref_row.addWidget(self.btn_ref_go)
+            m_l.addLayout(ref_row)
+            self.lbl_ref = QLabel("레퍼런스 없음")
+            self.lbl_ref.setObjectName("Muted")
+            self.lbl_ref.setWordWrap(True)
+            m_l.addWidget(self.lbl_ref)
+            str_row = QHBoxLayout()
+            self.sld_ref = QSlider(Qt.Orientation.Horizontal)
+            self.sld_ref.setRange(0, 100)
+            self.sld_ref.setValue(60)
+            self.lbl_ref_pct = QLabel("반영 60%")
+            self.sld_ref.valueChanged.connect(lambda v: self.lbl_ref_pct.setText(f"반영 {v}%"))
+            str_row.addWidget(self.sld_ref, 1)
+            str_row.addWidget(self.lbl_ref_pct)
+            m_l.addLayout(str_row)
+            self.chk_ref_loud = QCheckBox("레퍼런스의 음량도 맞추기")
+            self.chk_ref_loud.setChecked(True)
+            m_l.addWidget(self.chk_ref_loud)
+            self.ref_profile = None
+            self.btn_ref_file.clicked.connect(self._pick_reference)
+            self.btn_ref_go.clicked.connect(self._analyze_reference)
+            self.ed_ref.returnPressed.connect(self._analyze_reference)
 
             # Render range (unified mm:ss or seconds)
             rng_lbl = QLabel("렌더 구간 (선택, 분:초 또는 초)")
@@ -2249,6 +2291,7 @@ def _build_qt_app():
             self.stack.setCurrentIndex(1)
             self._refresh_table()
             use_tpl = self.rb_tpl.isChecked() and not has_osc_roles
+            self.hud.start("analyze")
             self._run(lambda: self._job_analyze(use_tpl))
 
         def _job_analyze(self, use_tpl: bool):
@@ -2259,13 +2302,20 @@ def _build_qt_app():
                 except (OSError, ValueError):
                     tpl = None
             # Tracks already named/assigned via OSC keep their roles; remaining "other" tracks get auto-classified
-            analyze(self.project, self._emit_progress, self.cancel, auto_roles=tpl is None)
+            analyze(self.project, self._emit_progress, self.cancel, auto_roles=tpl is None,
+                    monitor=self._hud_monitor)
             n = self.project.apply_template(tpl) if tpl else None
             mute_silent(self.project)
             if tpl:
                 probe.auto_roles(self.project)
             self._emit_progress(1.0, "보컬 남/여 판별 중…")
             probe.auto_voices(self.project)
+            lines = []
+            for i, t in enumerate(self.project.tracks, 1):
+                conf = f" {t.role_conf * 100:.0f}%" if t.role_conf is not None else ""
+                vox = "  VOX ♂" if t.voice == "male" else "  VOX ♀" if t.voice == "female" else ""
+                lines.append(f"CH{i:02d} {t.name[:12]:<12} → [{ROLES[t.role].label}]{conf}{vox}")
+            self.signals.hud.emit("roles", lines)
             self.signals.finished.emit("analyzed", n)
 
         # ------------------------------------------------------------------ Table
@@ -2554,6 +2604,36 @@ def _build_qt_app():
                 self.status_lbl.setText(f"템플릿 적용 완료: {n}개 트랙")
 
         # ------------------------------------------------------------------ Render & Cut
+        def _pick_reference(self):
+            f, _ = QFileDialog.getOpenFileName(
+                self, "레퍼런스 오디오 파일", str(Path.home() / "Music"),
+                "오디오 (*.wav *.flac *.mp3 *.m4a *.aac *.ogg *.opus);;모든 파일 (*)")
+            if f:
+                self.ed_ref.setText(f)
+                self._analyze_reference()
+
+        def _analyze_reference(self):
+            src = self.ed_ref.text().strip()
+            if not src:
+                self.ref_profile = None
+                self.lbl_ref.setText("레퍼런스 없음")
+                return
+            if self._busy():
+                return
+            self.ref_profile = None
+            self.lbl_ref.setText("레퍼런스 분석 중… (유튜브는 내려받아 분석 후 즉시 삭제합니다)")
+            from . import reference
+
+            def job():
+                try:
+                    prof = reference.load_reference(src, self._emit_progress)
+                except reference.ReferenceError as e:
+                    self.signals.finished.emit("ref_failed", str(e))
+                    return
+                self.signals.finished.emit("ref_ready", prof)
+
+            self._run(job)
+
         def _collect_settings(self, preview: bool) -> MixSettings | None:
             try:
                 start_txt = self.ed_start.text().strip()
@@ -2579,6 +2659,11 @@ def _build_qt_app():
                 export_stems=self.chk_stems.isChecked() and not preview,
                 auto_fix=self.chk_autofix.isChecked(),
                 room=self.chk_room.isChecked(),
+                edrum=self.chk_edrum.isChecked(),
+                auto_level=self.chk_autolevel.isChecked(),
+                reference=self.ref_profile,
+                ref_strength=self.sld_ref.value() / 100.0,
+                ref_loudness=self.chk_ref_loud.isChecked(),
             )
 
         def start_render(self, preview: bool):
@@ -2672,6 +2757,17 @@ def _build_qt_app():
 
         def _hud_monitor(self, kind: str, data):
             # render thread: turn raw blocks into small display data, ~30 updates/s at most
+            if kind == "analyze_block":
+                now = time.monotonic()
+                if now - self._hud_last < 0.033:
+                    return
+                self._hud_last = now
+                from .hud import spectrum_bands
+
+                lv, summed = data
+                self.signals.hud.emit("bands", spectrum_bands(summed, self.project.fs))
+                self.signals.hud.emit("levels", lv)
+                return
             if kind != "block":
                 self.signals.hud.emit(kind, data)
                 return
@@ -2743,9 +2839,22 @@ def _build_qt_app():
                 self.worker.join(timeout=2)
             self._set_busy_ui(False)
 
+            if kind == "ref_ready":
+                self.ref_profile = data
+                self.lbl_ref.setText("레퍼런스: " + data.summary())
+                self.status_lbl.setText("레퍼런스 분석 완료 — 믹스에 반영됩니다.")
+                return
+            if kind == "ref_failed":
+                self.ref_profile = None
+                self.lbl_ref.setText("레퍼런스 실패")
+                QMessageBox.warning(self, "레퍼런스", data)
+                return
+
             if kind == "loaded":
                 self._handle_loaded(data)
             elif kind == "analyzed":
+                if self.hud.isVisible():
+                    self.hud.finish(True)
                 self.prog.setValue(1000)
                 self.pct_lbl.setText("100%")
                 self._refresh_table()
