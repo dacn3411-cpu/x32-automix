@@ -416,7 +416,11 @@ MAX_EXTRA_GAIN_DB = 6.0  # master gain may exceed the first estimate by at most 
 
 
 def render(project: Project, settings: MixSettings, out_path: str | Path,
-           progress: ProgressFn | None = None, cancel: threading.Event | None = None) -> dict:
+           progress: ProgressFn | None = None, cancel: threading.Event | None = None,
+           monitor: Callable[[str, object], None] | None = None) -> dict:
+    """monitor(kind, data), optional, for live displays (called on the render thread):
+    "plan" [(track, StripPlan)], "faders" {key: fader_db},
+    "levels" {key: rms_db}, "block" (stereo mix ndarray, {key: rms_db} or None, stage)."""
     out_path = Path(out_path)
     fs = project.fs
     plans = plan(project, settings.auto_fix, settings.room)
@@ -432,6 +436,11 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
         raise RuntimeError("렌더 구간이 비어 있습니다.")
     prog = progress or (lambda f, m: None)
     pre = min(start, int(fs * PREROLL_S))
+    if monitor:
+        monitor("plan", [(t, plans[t.key]) for t in active])
+
+    def rms_db(y: np.ndarray) -> float:
+        return float(10 * np.log10(np.mean(y * y) + 1e-12)) if len(y) else -120.0
 
     # ---- pass 2: processed loudness per strip
     strips = {t.key: Strip(plans[t.key], fs, where) for t in active}
@@ -446,8 +455,14 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
             _check(cancel)
             n = min(BLOCK, total - done)
             blocks = rd.read(n)
+            lv = {}
             for t in active:
-                meters[t.key].add(strips[t.key](blocks[t.stream][:, t.channel], blocks))
+                y = strips[t.key](blocks[t.stream][:, t.channel], blocks)
+                meters[t.key].add(y)
+                if monitor:
+                    lv[t.key] = rms_db(y)
+            if monitor:
+                monitor("levels", lv)
             done += n
             prog(0.4 * done / total, f"채널 처리/레벨 측정 {done / fs:,.0f}/{total / fs:,.0f}초")
     # tracks silent in this range neither share their role's level nor take a pan slot
@@ -468,6 +483,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
             p.fader_db = ANCHOR_LUFS + pr.target_lu - share - p.processed_lufs + t.gain_db
         else:
             p.fader_db = -math.inf
+    if monitor:
+        monitor("faders", {t.key: plans[t.key].fader_db for t in active})
         p.fader_db = float(min(p.fader_db, 24.0))  # sanity cap
 
     # ---- pass 3: mix to temp
@@ -494,7 +511,7 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     mid_lp, mid_hp = (dsp.SosFilter(np.array([dsp.biquad(k, fs, MONO_BASS_HZ, q=0.7071)] * 2))
                       for k in ("lowpass", "highpass"))
 
-    def mix_block(blocks, write_stems: bool) -> np.ndarray:
+    def mix_block(blocks, write_stems: bool, levels: dict | None = None) -> np.ndarray:
         n = len(blocks[0])
         mix = np.zeros((n, 2))
         send = np.zeros(n)
@@ -503,6 +520,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
             if not np.isfinite(p.fader_db):
                 continue
             y = strips[t.key](blocks[t.stream][:, t.channel], blocks) * dsp.db_to_lin(p.fader_db)
+            if levels is not None:
+                levels[t.key] = rms_db(y)
             if write_stems and t.key in stem_files:
                 stem_files[t.key].write(y.astype(np.float32))
             gl, gr = dsp.pan_gains(p.pan)
@@ -536,7 +555,10 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                 while done < total:
                     _check(cancel)
                     n = min(BLOCK, total - done)
-                    mix = mix_block(rd.read(n), True)
+                    lv = {} if monitor else None
+                    mix = mix_block(rd.read(n), True, lv)
+                    if monitor:
+                        monitor("block", (mix, lv, "mix"))
                     tf.write(mix.astype(np.float32))
                     mix_meter.add(mix)
                     pw = np.concatenate([mix_rem, np.max(mix ** 2, axis=1)])
@@ -565,7 +587,10 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                     x = tf.read(BLOCK, dtype="float64", always_2d=True)
                     if not len(x):
                         break
-                    gf.write(glue(x).astype(np.float32))
+                    gx = glue(x)
+                    gf.write(gx.astype(np.float32))
+                    if monitor:
+                        monitor("block", (gx, None, "glue"))
                     pos += len(x)
                     prog(0.8 + 0.05 * pos / total, "버스 컴프")
             tmp.unlink(missing_ok=True)
@@ -608,6 +633,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                             tp_peak = max(tp_peak, float(np.max(tpm(y)[1], initial=0.0)))
                         if outf is not None:
                             outf.write(y)
+                        if monitor and len(y):
+                            monitor("block", (y, None, "master"))
                         if last:
                             break
                         prog(0.85 + 0.15 * (it + pos / total) / 3, "마스터링 (라우드니스/리미터)")

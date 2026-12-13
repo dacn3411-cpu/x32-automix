@@ -578,6 +578,7 @@ def _build_qt_app():
         finished = Signal(str, object)
         error = Signal(str)
         cancelled = Signal()
+        hud = Signal(str, object)
 
     class PeakMeterDelegate(QStyledItemDelegate):
         """Paints a sleek horizontal dBFS level bar behind the peak readout."""
@@ -1140,7 +1141,18 @@ def _build_qt_app():
             self.setAcceptDrops(True)
 
             self._build_ui()
+            from .hud import MixHud
+
+            self.hud = MixHud(self.centralWidget())
+            self.hud.abort.connect(self.cancel.set)
+            self.signals.hud.connect(self.hud.on_data)
+            self._hud_last = 0.0
             QTimer.singleShot(400, self._init_sd_watch)
+
+        def resizeEvent(self, event):
+            super().resizeEvent(event)
+            if hasattr(self, "hud"):
+                self.hud.setGeometry(self.centralWidget().rect())
 
         # ------------------------------------------------------------------ UI build
         def _register_action(self, w: QWidget) -> QWidget:
@@ -2593,10 +2605,11 @@ def _build_qt_app():
                 out = out_dir / f"{stem}_{i}{ext}"
                 i += 1
             mp3 = FORMATS[self.cb_fmt.currentText()] == "mp3"
+            self.hud.start()
             self._run(lambda: self._job_render(st, out, mp3))
 
         def _job_render(self, st: MixSettings, out: Path, mp3: bool = False):
-            rep = render(self.project, st, out, self._emit_progress, self.cancel)
+            rep = render(self.project, st, out, self._emit_progress, self.cancel, monitor=self._hud_monitor)
             if mp3:
                 self._emit_progress(1.0, "MP3로 저장 중…")
                 rep["mp3"] = str(
@@ -2656,6 +2669,22 @@ def _build_qt_app():
             self.worker = threading.Thread(target=wrap, daemon=True)
             self.worker.start()
 
+        def _hud_monitor(self, kind: str, data):
+            # render thread: turn raw blocks into small display data, ~30 updates/s at most
+            if kind != "block":
+                self.signals.hud.emit(kind, data)
+                return
+            now = time.monotonic()
+            if now - self._hud_last < 0.033:
+                return
+            self._hud_last = now
+            mix, levels, _stage = data
+            from .hud import spectrum_bands
+
+            self.signals.hud.emit("bands", spectrum_bands(mix, self.project.fs))
+            if levels:
+                self.signals.hud.emit("levels", levels)
+
         def _emit_progress(self, frac: float, msg: str):
             now = time.monotonic()
             if now - self._last_progress >= 0.08 or frac >= 1.0:
@@ -2666,6 +2695,8 @@ def _build_qt_app():
             self.prog.setValue(int(max(0.0, min(1.0, frac)) * 1000))
             self.status_lbl.setText(msg)
             self.pct_lbl.setText(f"{int(max(0.0, min(1.0, frac)) * 100)}%")
+            if self.hud.isVisible():
+                self.hud.on_progress(frac, msg)
 
         def _on_finished(self, kind: str, data):
             if kind == "waveform_loaded":
@@ -2736,6 +2767,8 @@ def _build_qt_app():
                     QTimer.singleShot(60, lambda: self.start_render(False))
             elif kind == "rendered":
                 out, rep = data
+                if self.hud.isVisible():
+                    self.hud.finish(True)
                 self.last_output = out
                 self.btn_open_out.setEnabled(True)
                 self.lbl_cut_src.setText(f"대상: {out.name}")
@@ -2759,6 +2792,8 @@ def _build_qt_app():
         def _on_cancelled(self):
             if self.worker is not None:
                 self.worker.join(timeout=2)
+            if self.hud.isVisible():
+                self.hud.finish(False)
             self._set_busy_ui(False)
             self.prog.setValue(0)
             self.pct_lbl.setText("")
@@ -2767,6 +2802,8 @@ def _build_qt_app():
         def _on_error(self, msg: str):
             if self.worker is not None:
                 self.worker.join(timeout=2)
+            if self.hud.isVisible():
+                self.hud.finish(False)
             self._set_busy_ui(False)
             self.status_lbl.setText(f"오류: {msg}")
             QMessageBox.critical(self, "오류", msg)
@@ -2828,7 +2865,9 @@ def main():
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setStyleSheet(DARK_QSS)
+    from .hud import futurize_qss
+
+    app.setStyleSheet(futurize_qss(DARK_QSS))
     icon_path = Path(__file__).with_name("icon.png")
     if icon_path.is_file():
         icon = QIcon(str(icon_path))
