@@ -6,7 +6,7 @@ import pytest
 
 from synth import FS
 from test_v022 import _proj, _riding_project
-from x32automix import dsp, hud, reference
+from x32automix import dsp, reference
 from x32automix.engine import MixSettings, Strip, analyze, plan, render, strip_response
 from x32automix.sources import discover
 
@@ -100,9 +100,13 @@ def test_analysis_emits_levels_spectrum_input_and_track_stats(tmp_path):
 
 @pytest.mark.skipif(not os.environ.get("QT_QPA_PLATFORM") and os.name != "nt", reason="needs offscreen Qt")
 def test_hud_paints_only_with_engine_data(tmp_path):
-    pytest.importorskip("PySide6")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtWidgets import QApplication, QWidget
+    try:  # CI runners without Qt's system libraries (libEGL) skip the painting check
+        from PySide6.QtWidgets import QApplication, QWidget
+
+        from x32automix import hud
+    except ImportError as e:
+        pytest.skip(f"Qt not usable here: {e}")
     app = QApplication.instance() or QApplication([])
     host = QWidget()
     host.resize(1280, 800)
