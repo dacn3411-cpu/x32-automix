@@ -240,6 +240,7 @@ class LookaheadLimiter:
         self.tp = TruePeak(channels)
         self.delay = self.L + self.tp.H
         self.rel = ReleaseHold(fs, release_ms)
+        self.last_gr_db = np.zeros(0)
         self.r_hist = np.zeros(2 * self.L)
         self.x_hist = np.zeros((self.L, channels))
         self.channels = channels
@@ -258,6 +259,7 @@ class LookaheadLimiter:
         i = np.arange(L, L + n)  # output sample indices in r_all coordinates
         a = (c[i + 1] - c[i - L + 1]) / L
         gr = self.rel(a)
+        self.last_gr_db = gr
         x_all = np.concatenate([self.x_hist, x])
         y = x_all[:n] * db_to_lin(-gr)[:, None]
         self.x_hist = x_all[n:]

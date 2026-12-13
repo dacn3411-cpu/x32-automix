@@ -2314,7 +2314,8 @@ def _build_qt_app():
             for i, t in enumerate(self.project.tracks, 1):
                 conf = f" {t.role_conf * 100:.0f}%" if t.role_conf is not None else ""
                 vox = "  VOX ♂" if t.voice == "male" else "  VOX ♀" if t.voice == "female" else ""
-                lines.append(f"CH{i:02d} {t.name[:12]:<12} → [{ROLES[t.role].label}]{conf}{vox}")
+                why = f"  ({t.role_reason})" if t.role_reason else ""
+                lines.append(f"CH{i:02d} {t.name[:12]:<12} → [{ROLES[t.role].label}]{conf}{vox}{why}")
             self.signals.hud.emit("roles", lines)
             self.signals.finished.emit("analyzed", n)
 
@@ -2765,8 +2766,19 @@ def _build_qt_app():
                 from .hud import spectrum_bands
 
                 lv, summed = data
-                self.signals.hud.emit("bands", spectrum_bands(summed, self.project.fs))
+                self.signals.hud.emit("bands", ("scan", spectrum_bands(summed, self.project.fs)))
                 self.signals.hud.emit("levels", lv)
+                return
+            if kind == "master_block":
+                now = time.monotonic()
+                if now - self._hud_last < 0.033:
+                    return
+                self._hud_last = now
+                from .hud import spectrum_bands
+
+                before, after = data
+                self.signals.hud.emit("bands_pair", (spectrum_bands(before, self.project.fs),
+                                                     spectrum_bands(after, self.project.fs)))
                 return
             if kind != "block":
                 self.signals.hud.emit(kind, data)
@@ -2775,10 +2787,10 @@ def _build_qt_app():
             if now - self._hud_last < 0.033:
                 return
             self._hud_last = now
-            mix, levels, _stage = data
+            mix, levels, stage = data
             from .hud import spectrum_bands
 
-            self.signals.hud.emit("bands", spectrum_bands(mix, self.project.fs))
+            self.signals.hud.emit("bands", (stage, spectrum_bands(mix, self.project.fs)))
             if levels:
                 self.signals.hud.emit("levels", levels)
 

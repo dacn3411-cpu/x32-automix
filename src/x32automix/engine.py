@@ -280,6 +280,11 @@ def analyze(project: Project, progress: ProgressFn | None = None,
         s.band_db = band_levels(freqs, psd_acc[:, ti])
         t.stats = s
         t.loud_frame = loud[ti][1]
+    if monitor:
+        monitor("track_stats", {t.key: {"peak_db": t.stats.peak_db, "lufs": t.stats.loudness,
+                                        "noise_db": t.stats.noise_db, "active": t.stats.active_ratio,
+                                        "loud_db": t.stats.loud_db, "freqs": t.stats.band_freqs,
+                                        "band_db": t.stats.band_db} for t in project.tracks})
     mute_silent(project)
     if auto_roles:
         if progress:
@@ -380,6 +385,42 @@ def plan(project: Project, auto_fix: bool = True, room: bool = True, edrum: bool
     return plans
 
 
+def _rms_db(y: np.ndarray) -> float:
+    return float(10 * np.log10(np.mean(y * y) + 1e-12)) if len(y) else -120.0
+
+
+def _trace(v: np.ndarray, n: int = 24) -> list[float]:
+    """Down-sample a per-sample control signal to n points (max of each slice) for display."""
+    if not len(v):
+        return []
+    k = max(1, len(v) // n)
+    m = len(v) // k
+    return np.max(np.asarray(v)[: m * k].reshape(m, k), axis=1).tolist()
+
+
+def strip_sos(p: StripPlan, fs: float) -> np.ndarray:
+    """The strip's HPF / LPF / EQ / corrective-EQ biquads as one SOS matrix."""
+    sos = []
+    if p.hpf_hz:
+        q = (0.5412, 1.3066)  # 4th-order Butterworth (24 dB/oct) as two biquads
+        sos += [dsp.biquad("highpass", fs, p.hpf_hz, q=qq) for qq in q]
+    if p.lpf_hz:
+        sos += [dsp.biquad("lowpass", fs, p.lpf_hz, q=0.707)]
+    for b in list(p.eq) + list(p.corrective_eq):
+        sos.append(dsp.biquad(b.kind, fs, b.freq, b.gain_db, b.q))
+    return np.array(sos) if sos else np.zeros((0, 6))
+
+
+def strip_response(p: StripPlan, fs: float, n: int = 96) -> tuple[np.ndarray, np.ndarray]:
+    """Magnitude response (Hz, dB) of the filters the strip really applies."""
+    f = np.geomspace(20, min(20000, fs * 0.48), n)
+    sos = strip_sos(p, fs)
+    if not len(sos):
+        return f, np.zeros(n)
+    _, h = signal.sosfreqz(sos, worN=f, fs=fs)
+    return f, 20 * np.log10(np.maximum(np.abs(h), 1e-6))
+
+
 class Strip:
     """A channel strip: debleed -> align -> HPF/LPF -> EQ -> gate/expander -> comp."""
 
@@ -391,32 +432,35 @@ class Strip:
         self.sign = -1.0 if p.invert else 1.0
         self.exp = (dsp.Gate(fs, p.exp_thr_db, range_db=-10.0, attack_ms=3.0, release_ms=250.0)
                     if p.exp_thr_db is not None else None)
-        sos = []
-        if p.hpf_hz:
-            q = (0.5412, 1.3066)  # 4th-order Butterworth (24 dB/oct) as two biquads
-            sos += [dsp.biquad("highpass", fs, p.hpf_hz, q=qq) for qq in q]
-        if p.lpf_hz:
-            sos += [dsp.biquad("lowpass", fs, p.lpf_hz, q=0.707)]
-        for b in list(p.eq) + list(p.corrective_eq):
-            sos.append(dsp.biquad(b.kind, fs, b.freq, b.gain_db, b.q))
-        self.filt = dsp.SosFilter(np.array(sos) if sos else np.zeros((0, 6)))
+        self.filt = dsp.SosFilter(strip_sos(p, fs))
         self.gate = dsp.Gate(fs, p.gate_thr_db) if p.gate_thr_db is not None else None
         self.comp = (dsp.Compressor(fs, p.comp_thr_db, p.comp_ratio, p.comp_attack_ms, p.comp_release_ms)
                      if p.comp_thr_db is not None and p.comp_ratio > 1 else None)
+        self.tel: dict = {}  # what this strip did to the last block (for live displays)
 
     def __call__(self, x: np.ndarray, blocks: list[np.ndarray] | None = None) -> np.ndarray:
         y = x.astype(np.float64)
+        tel = self.tel
+        tel["in_db"] = _rms_db(y)
         for refs, fir in self.debleed:
             y = y - fir(sum(blocks[s][:, c] for s, c in refs))
         if self.delay:
             y = self.delay(y)
         y = self.filt(y * self.sign)
+        pre = _rms_db(y)
         if self.gate:
             y = self.gate(y)
+            tel["gate_db"] = _rms_db(y) - pre
         if self.exp:
+            pre = _rms_db(y)
             y = self.exp(y)
+            tel["exp_db"] = _rms_db(y) - pre
         if self.comp:
             y = self.comp(y)
+            gr = self.comp.last_gr_db
+            tel["gr_db"] = float(np.mean(gr)) if len(gr) else 0.0
+            tel["gr_trace"] = _trace(gr)
+        tel["out_db"] = _rms_db(y)
         return y
 
 
@@ -454,6 +498,7 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     pre = min(start, int(fs * PREROLL_S))
     if monitor:
         monitor("plan", [(t, plans[t.key]) for t in active])
+        monitor("eq", {t.key: strip_response(plans[t.key], fs) for t in active})
 
     def rms_db(y: np.ndarray) -> float:
         return float(10 * np.log10(np.mean(y * y) + 1e-12)) if len(y) else -120.0
@@ -474,8 +519,11 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
             n = min(BLOCK, total - done)
             blocks = rd.read(n)
             lv = {}
+            tel = {}
             for t in active:
                 y = strips[t.key](blocks[t.stream][:, t.channel], blocks)
+                if monitor:
+                    tel[t.key] = dict(strips[t.key].tel)
                 meters[t.key].add(y)
                 if t.key in frame_pw:
                     frame_pw[t.key].add(y * y)
@@ -483,6 +531,7 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                     lv[t.key] = rms_db(y)
             if monitor:
                 monitor("levels", lv)
+                monitor("strip", tel)
             done += n
             prog(0.4 * done / total, f"채널 처리/레벨 측정 {done / fs:,.0f}/{total / fs:,.0f}초")
     # tracks silent in this range neither share their role's level nor take a pan slot
@@ -505,6 +554,7 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
             p.fader_db = -math.inf
         p.fader_db = float(min(p.fader_db, 24.0))  # sanity cap
     if monitor:
+        monitor("pans", {t.key: plans[t.key].pan for t in active})
         monitor("faders", {t.key: plans[t.key].fader_db for t in active})
 
     # ---- vocal ride: per-frame gain keeping each lead voice at its usual distance above the band
@@ -523,6 +573,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                 if info["target_diff_db"] is not None and (info["max_db"] > 0.4 or info["min_db"] < -0.4):
                     ride[t.key] = curve
                 level_info.setdefault("vocal_ride", {})[t.name] = info
+                if monitor:
+                    monitor("ride_plan", (t.name, info, t.key in ride))
 
     # ---- pass 3: mix to temp
     strips = {t.key: Strip(plans[t.key], fs, where) for t in active}
@@ -551,6 +603,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     mid_lp, mid_hp = (dsp.SosFilter(np.array([dsp.biquad(k, fs, MONO_BASS_HZ, q=0.7071)] * 2))
                       for k in ("lowpass", "highpass"))
 
+    tel3: dict = {}
+
     def mix_block(blocks, write_stems: bool, levels: dict | None = None, offset: int = 0) -> np.ndarray:
         n = len(blocks[0])
         mix = np.zeros((n, 2))
@@ -560,8 +614,13 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
             if not np.isfinite(p.fader_db):
                 continue
             y = strips[t.key](blocks[t.stream][:, t.channel], blocks) * dsp.db_to_lin(p.fader_db)
+            if monitor:
+                tel3[t.key] = dict(strips[t.key].tel)
             if t.key in ride:
-                y = y * leveling.sample_gain(ride[t.key], offset, n, hop)
+                rg = leveling.sample_gain(ride[t.key], offset, n, hop)
+                y = y * rg
+                if monitor:
+                    tel3[t.key]["ride_db"] = float(20 * np.log10(np.mean(rg) + 1e-9))
             if levels is not None:
                 levels[t.key] = rms_db(y)
             if write_stems and t.key in stem_files:
@@ -601,6 +660,7 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                     mix = mix_block(rd.read(n), True, lv, done)
                     if monitor:
                         monitor("block", (mix, lv, "mix"))
+                        monitor("strip", dict(tel3))
                     tf.write(mix.astype(np.float32))
                     mix_meter.add(mix)
                     if spec_acc is not None:
@@ -641,6 +701,16 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                                              settings.ref_loudness, fs)
                 if match.target_lufs is not None:
                     settings = replace(settings, target_lufs=match.target_lufs)
+                if monitor:
+                    eqc = np.zeros(len(reference.BAND_FREQS))
+                    if match.eq:
+                        _, h = signal.sosfreqz(reference.eq_sos(match.eq, fs), worN=reference.BAND_FREQS, fs=fs)
+                        eqc = 20 * np.log10(np.maximum(np.abs(h), 1e-6))
+                    monitor("reference", {"freqs": reference.BAND_FREQS.tolist(),
+                                          "target": list(settings.reference.band_db), "mix": bands.tolist(),
+                                          "eq": eqc.tolist(), "width": match.width,
+                                          "target_lufs": match.target_lufs, "glue_ratio": match.glue_ratio,
+                                          "name": settings.reference.name})
         src = tmp
         if settings.glue or mcurve is not None or match is not None:
             prog(0.8, "레벨링 · 레퍼런스 맞춤 · 버스 컴프" if (mcurve is not None or match) else "버스 컴프")
@@ -668,6 +738,11 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                     post_meter.add(gx)
                     if monitor:
                         monitor("block", (gx, None, "glue"))
+                        lvl = float(20 * np.log10(np.mean(leveling.sample_gain(mcurve, pos, len(x), hop)) + 1e-9)) \
+                            if mcurve is not None else 0.0
+                        gr = glue.last_gr_db if glue is not None else np.zeros(0)
+                        monitor("glue", {"gr_db": float(np.mean(gr)) if len(gr) else 0.0, "trace": _trace(gr),
+                                         "leveler_db": lvl, "lufs": post_meter.integrated()})
                     pos += len(x)
                     prog(0.8 + 0.05 * pos / total, "버스 컴프")
             tmp.unlink(missing_ok=True)
@@ -685,6 +760,7 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
             meter = dsp.LoudnessMeter(fs, 2)
             lim = dsp.LookaheadLimiter(fs, settings.ceiling_db)
             tpm = dsp.TruePeak(2) if write else None
+            out_acc = reference.SpectrumAccumulator(fs) if (write and match is not None) else None
             g = float(dsp.db_to_lin(gain_db))
             skip = lim.delay
             outf = sf.SoundFile(str(out_path), "w", fs, 2, sub, format=fmt) if write else None
@@ -713,8 +789,17 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                             tp_peak = max(tp_peak, float(np.max(tpm(y)[1], initial=0.0)))
                         if outf is not None:
                             outf.write(y)
+                        if out_acc is not None and len(y):
+                            out_acc.add((y[:, 0] + y[:, 1]) / 2)
                         if monitor and len(y):
                             monitor("block", (y, None, "master"))
+                            monitor("master_block", (x[: len(y)] * g, y))
+                            grm = lim.last_gr_db
+                            monitor("master", {"pass": it, "of": 3, "gain_db": gain_db,
+                                               "peak_db": float(dsp.lin_to_db(np.max(np.abs(y)))),
+                                               "gr_db": float(np.max(grm)) if len(grm) else 0.0,
+                                               "trace": _trace(grm), "lufs": meter.integrated(),
+                                               "target": settings.target_lufs, "ceiling": settings.ceiling_db})
                         if last:
                             break
                         prog(0.85 + 0.15 * (it + pos / total) / 3, "마스터링 (라우드니스/리미터)")
@@ -723,6 +808,10 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                     outf.close()
             if tpm is not None:
                 tp_peak = max(tp_peak, float(np.max(tpm.flush(), initial=0.0)))
+            if out_acc is not None and monitor:
+                rb = out_acc.bands_db()
+                if rb is not None:
+                    monitor("ref_result", rb.tolist())
             final_lufs = meter.integrated()
             if not write and np.isfinite(final_lufs):
                 gain_db = min(gain_db + settings.target_lufs - final_lufs, gain0 + MAX_EXTRA_GAIN_DB)
