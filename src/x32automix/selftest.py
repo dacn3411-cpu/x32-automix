@@ -27,4 +27,28 @@ def run() -> int:
         rep = render(p, MixSettings(), Path(d) / "mix.wav")
         ok = rep["result_lufs"] is not None and abs(rep["result_lufs"] + 14) < 1.5 and rep["result_peak_db"] <= -0.99
         print("SELFTEST", "OK" if ok else "FAIL", rep["result_lufs"], rep["result_peak_db"])
-        return 0 if ok else 1
+        return (0 if ok else 1) | _check_youtube_bundle()
+
+
+def _check_youtube_bundle() -> int:
+    """In the frozen app, YouTube references need yt-dlp, its JS solver (yt-dlp-ejs) and a JS runtime."""
+    import subprocess
+    import sys
+
+    if not getattr(sys, "frozen", False):
+        return 0
+    try:
+        import yt_dlp  # noqa: F401
+        import yt_dlp_ejs  # noqa: F401
+
+        from .reference import find_js_runtime
+
+        rt = find_js_runtime()
+        if not rt:
+            raise RuntimeError("no JS runtime bundled")
+        v = subprocess.run([rt[1], "--version"], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=60).stdout.strip()
+        print("SELFTEST youtube OK", yt_dlp.version.__version__, rt[0], v.splitlines()[0] if v else "?")
+        return 0
+    except Exception as e:  # noqa: BLE001
+        print("SELFTEST youtube FAIL", e)
+        return 2

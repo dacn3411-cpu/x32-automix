@@ -322,6 +322,34 @@ def check_url(url: str) -> str:
     return u.geturl()
 
 
+def find_js_runtime() -> tuple[str, str] | None:
+    """YouTube makes yt-dlp solve JavaScript challenges, which needs a JS runtime (deno/node).
+
+    The Windows build ships deno next to the app; otherwise use one on PATH."""
+    import sys
+
+    exe = "deno.exe" if os.name == "nt" else "deno"
+    roots = [Path(getattr(sys, "_MEIPASS", "")), Path(sys.executable).parent, Path(__file__).resolve().parent]
+    for r in roots:
+        for cand in (r / exe, r / "bin" / exe):
+            if str(r) not in ("", ".") and cand.is_file():
+                return "deno", str(cand)
+    for name in ("deno", "node", "bun"):
+        p = shutil.which(name)
+        if p:
+            return name, p
+    return None
+
+
+def yt_dlp_options(dest: Path) -> dict:
+    opts = {"format": "bestaudio/best", "outtmpl": str(dest / "ref.%(ext)s"), "noplaylist": True,
+            "quiet": True, "no_warnings": True, "socket_timeout": 20, "retries": 3, "noprogress": True}
+    rt = find_js_runtime()
+    if rt:
+        opts["js_runtimes"] = {rt[0]: {"path": rt[1]}}
+    return opts
+
+
 def fetch_youtube(url: str, dest: Path, progress: ProgressFn | None = None) -> tuple[Path, str]:
     """Download the audio of a YouTube link into `dest` (temporary use only). Returns (file, title)."""
     url = check_url(url)
@@ -331,8 +359,7 @@ def fetch_youtube(url: str, dest: Path, progress: ProgressFn | None = None) -> t
     except ImportError as e:
         raise ReferenceError("유튜브 다운로드 기능(yt-dlp)이 설치되어 있지 않습니다. 곡 파일(MP3/WAV 등)을 직접 "
                              "지정해 주세요.") from e
-    opts = {"format": "bestaudio/best", "outtmpl": str(dest / "ref.%(ext)s"), "noplaylist": True,
-            "quiet": True, "no_warnings": True, "socket_timeout": 20, "retries": 3, "noprogress": True}
+    opts = yt_dlp_options(dest)
     try:
         prog(0.02, "유튜브 정보 확인 중…")
         with yt_dlp.YoutubeDL(opts) as y:

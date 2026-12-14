@@ -40,3 +40,23 @@ def test_prefs_roundtrip(tmp_path: Path):
     assert gui.load_prefs(p) == {"out_dir": "D:/Mixes", "other": 1}
     p.write_text("not json", encoding="utf-8")
     assert gui.load_prefs(p) == {}
+
+
+def test_youtube_uses_bundled_deno(tmp_path: Path, monkeypatch):
+    import sys
+
+    from x32automix import reference
+
+    exe = tmp_path / ("deno.exe" if reference.os.name == "nt" else "deno")
+    exe.write_bytes(b"")
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    opts = reference.yt_dlp_options(tmp_path)
+    assert opts["js_runtimes"] == {"deno": {"path": str(exe)}}
+    assert opts["format"] == "bestaudio/best" and opts["noplaylist"]
+
+
+def test_youtube_without_runtime_leaves_yt_dlp_default(tmp_path: Path, monkeypatch):
+    from x32automix import reference
+
+    monkeypatch.setattr(reference, "find_js_runtime", lambda: None)
+    assert "js_runtimes" not in reference.yt_dlp_options(tmp_path)

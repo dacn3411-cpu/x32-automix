@@ -14,7 +14,7 @@ args = [
     "--paths", str(root / "src"),
     "--collect-submodules", "x32automix",
     "--add-data", f"{png}{os.pathsep}x32automix",
-    *[x for m in ("yt_dlp", "av") if importlib.util.find_spec(m) for x in ("--collect-all", m)],
+    *[x for m in ("yt_dlp", "yt_dlp_ejs", "av") if importlib.util.find_spec(m) for x in ("--collect-all", m)],
     "--exclude-module", "matplotlib", "--exclude-module", "PIL", "--exclude-module", "pytest",
     "--exclude-module", "tkinter",
     "--exclude-module", "PySide6.QtWebEngineCore", "--exclude-module", "PySide6.QtWebEngineWidgets",
@@ -25,6 +25,10 @@ args = [
     "--exclude-module", "PySide6.Qt3DCore", "--exclude-module", "PySide6.QtCharts",
     "--distpath", str(root / "dist"), "--workpath", str(root / "build"), "--specpath", str(root / "build"),
 ]
+# JS runtime for YouTube (yt-dlp needs one to solve YouTube's challenges); CI downloads it here
+deno = root / "packaging" / "bin" / ("deno.exe" if sys.platform.startswith("win") else "deno")
+if deno.is_file():
+    args += ["--add-binary", f"{deno}{os.pathsep}."]
 if ico.is_file() and sys.platform.startswith("win"):
     args += ["--icon", str(ico)]
 if sys.platform == "darwin":

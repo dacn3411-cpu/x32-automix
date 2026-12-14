@@ -9,3 +9,4 @@ dist/
 !tests/**/*.wav
 .venv/
 run_log.txt
+packaging/bin/
