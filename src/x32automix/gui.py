@@ -191,6 +191,62 @@ def desktop_dir() -> Path:
     return d if d.is_dir() else Path.home() / "Desktop"
 
 
+PREFS_FILE = Path(os.environ.get("APPDATA") or Path.home()) / "X32AutoMix" / "prefs.json"
+_BAD_NAME_CHARS = '<>:"/\\|?*'
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+_AUDIO_EXTS = (".mp3", ".wav", ".flac")
+
+
+def load_prefs(path: Path | None = None) -> dict:
+    try:
+        d = json.loads((path or PREFS_FILE).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_prefs(updates: dict, path: Path | None = None) -> None:
+    p = path or PREFS_FILE
+    try:
+        d = load_prefs(p)
+        d.update(updates)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass  # remembering the folder is a convenience; never block a mix over it
+
+
+def sanitize_filename(name: str) -> str:
+    """Turn what the user typed into a safe Windows file stem ('' means: use the automatic name)."""
+    s = name.strip()
+    if s.lower().endswith(_AUDIO_EXTS):
+        s = s[: s.rfind(".")]
+    s = "".join("_" if (c in _BAD_NAME_CHARS or ord(c) < 32) else c for c in s)
+    s = s.strip().rstrip(". ")
+    if s.split(".")[0].upper() in _RESERVED_NAMES:
+        s = "_" + s
+    return s[:150]
+
+
+def plan_outputs(
+    save_dir: Path, work_dir: Path, stem: str, render_ext: str, mp3: bool
+) -> tuple[Path, Path]:
+    """Return (render target, final file the user asked for) without overwriting anything.
+
+    MP3: the mix is rendered as WAV in the work folder (kept for section cuts) and the MP3 goes to
+    save_dir. WAV/FLAC: rendered straight into save_dir.
+    """
+    base = save_dir if not mp3 else work_dir
+    i, cur = 1, stem
+    while True:
+        out = base / (cur + render_ext)
+        final = save_dir / f"{cur}.mp3" if mp3 else out
+        if not (out.exists() or out.with_suffix(".report.json").exists() or final.exists()):
+            return out, final
+        i += 1
+        cur = f"{stem}_{i}"
+
+
 def open_folder(path: Path):
     try:
         if sys.platform.startswith("win"):
@@ -1113,6 +1169,7 @@ def _build_qt_app():
             self.cancel = threading.Event()
             self.worker: threading.Thread | None = None
             self.last_output: Path | None = None
+            self.last_saved: Path | None = None  # the file the user asked for (MP3 or WAV/FLAC in their folder)
             self._last_progress = 0.0
             self._refreshing = False
             self._action_widgets: list[QWidget] = []
@@ -1550,7 +1607,26 @@ def _build_qt_app():
             t2.setObjectName("CardTitle")
             r_l.addWidget(t2)
 
-            out_hint = QLabel(f"WAV/FLAC → Music/X32AutoMix  |  MP3 → 바탕화면")
+            g_out = QGridLayout()
+            g_out.setHorizontalSpacing(6)
+            g_out.setVerticalSpacing(6)
+            g_out.addWidget(QLabel("파일 이름"), 0, 0)
+            self.ed_out_name = QLineEdit("")
+            self.ed_out_name.setPlaceholderText("비우면 자동 (세션이름_automix)")
+            self.ed_out_name.setToolTip("확장자는 출력 형식에 맞춰 자동으로 붙습니다. 같은 이름이 있으면 _2, _3…을 붙여 덮어쓰지 않습니다.")
+            g_out.addWidget(self.ed_out_name, 0, 1, 1, 2)
+            g_out.addWidget(QLabel("저장 폴더"), 1, 0)
+            saved_dir = load_prefs().get("out_dir") or ""
+            self.ed_out_dir = QLineEdit(saved_dir if saved_dir and Path(saved_dir).is_dir() else str(desktop_dir()))
+            self.ed_out_dir.setToolTip("MP3/WAV/FLAC 결과가 저장될 폴더 (마지막 선택을 기억합니다)")
+            self.btn_out_dir = QPushButton("찾아보기…")
+            self.btn_out_dir.clicked.connect(self._pick_out_dir)
+            self._register_action(self.btn_out_dir)
+            g_out.addWidget(self.ed_out_dir, 1, 1)
+            g_out.addWidget(self.btn_out_dir, 1, 2)
+            g_out.setColumnStretch(1, 1)
+            r_l.addLayout(g_out)
+            out_hint = QLabel("MP3 선택 시 원본 WAV는 Music/X32AutoMix에도 보관")
             out_hint.setObjectName("PathHint")
             r_l.addWidget(out_hint)
 
@@ -1577,7 +1653,8 @@ def _build_qt_app():
 
             self.btn_open_out = QPushButton("결과 폴더 열기")
             self.btn_open_out.setEnabled(False)
-            self.btn_open_out.clicked.connect(lambda: self.last_output and open_folder(self.last_output.parent))
+            self.btn_open_out.clicked.connect(
+                lambda: (self.last_saved or self.last_output) and open_folder((self.last_saved or self.last_output).parent))
             r_l.addWidget(self.btn_open_out)
 
             side_l.addWidget(c_run)
@@ -2015,7 +2092,8 @@ def _build_qt_app():
                 self._input_devices = list_input_devices(refresh=can_reinit)
             except Exception as e:  # noqa: BLE001
                 self._input_devices = []
-                self.status_lbl.setText(f"오디오 장치 조회 오류: {e}")
+                if hasattr(self, "status_lbl"):  # also runs while the UI is still being built
+                    self.status_lbl.setText(f"오디오 장치 조회 오류: {e}")
             self.cb_dev.blockSignals(True)
             self.cb_dev.clear()
             for d in self._input_devices:
@@ -2682,29 +2760,40 @@ def _build_qt_app():
             ext = ".flac" if st.fmt == "flac" else ".wav"
             first = self.project.streams[0].files[0]
             xlive = self.project.streams[0].is_xlive
-            out_dir = Path.home() / "Music" / "X32AutoMix"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            stem = (first.parent.name if xlive else first.stem) + ("_preview" if preview else "_automix")
-            out = out_dir / (stem + ext)
-            i = 2
-            while (
-                out.exists()
-                or out.with_suffix(".report.json").exists()
-                or (desktop_dir() / f"{out.stem}.mp3").exists()
-            ):
-                out = out_dir / f"{stem}_{i}{ext}"
-                i += 1
+            work_dir = Path.home() / "Music" / "X32AutoMix"
+            save_txt = self.ed_out_dir.text().strip()
+            save_dir = Path(os.path.expandvars(os.path.expanduser(save_txt))) if save_txt else desktop_dir()
+            try:
+                work_dir.mkdir(parents=True, exist_ok=True)
+                save_dir.mkdir(parents=True, exist_ok=True)
+                probe_f = save_dir / ".x32automix_write_test"
+                probe_f.write_bytes(b"")
+                probe_f.unlink()
+            except OSError as e:
+                QMessageBox.critical(self, "저장 폴더 오류", f"이 폴더에 저장할 수 없습니다:\n{save_dir}\n\n{e}")
+                return
+            user_stem = sanitize_filename(self.ed_out_name.text())
+            stem = user_stem or ((first.parent.name if xlive else first.stem) + "_automix")
+            if preview:
+                stem = (user_stem or (first.parent.name if xlive else first.stem)) + "_preview"
             mp3 = FORMATS[self.cb_fmt.currentText()] == "mp3"
+            out, final = plan_outputs(save_dir, work_dir, stem, ext, mp3)
+            save_prefs({"out_dir": str(save_dir)})
             self.hud.start()
-            self._run(lambda: self._job_render(st, out, mp3))
+            self._run(lambda: self._job_render(st, out, final if mp3 else None))
 
-        def _job_render(self, st: MixSettings, out: Path, mp3: bool = False):
+        def _pick_out_dir(self):
+            cur = self.ed_out_dir.text().strip() or str(desktop_dir())
+            d = QFileDialog.getExistingDirectory(self, "결과를 저장할 폴더 선택", cur)
+            if d:
+                self.ed_out_dir.setText(str(Path(d)))
+                save_prefs({"out_dir": str(Path(d))})
+
+        def _job_render(self, st: MixSettings, out: Path, mp3_out: Path | None = None):
             rep = render(self.project, st, out, self._emit_progress, self.cancel, monitor=self._hud_monitor)
-            if mp3:
+            if mp3_out is not None:
                 self._emit_progress(1.0, "MP3로 저장 중…")
-                rep["mp3"] = str(
-                    export_section(out, 0, 1e9, "mp3", fade_s=0.0, out=desktop_dir() / f"{out.stem}.mp3")
-                )
+                rep["mp3"] = str(export_section(out, 0, 1e9, "mp3", fade_s=0.0, out=mp3_out))
             self.signals.finished.emit("rendered", (out, rep))
 
         def export_cut(self):
@@ -2903,12 +2992,16 @@ def _build_qt_app():
                 self.status_lbl.setText(
                     f"완료: {out.name}  ({rep['result_lufs']} LUFS, 피크 {rep['result_peak_db']} dBFS)"
                 )
-                shown = rep.get("mp3") or out
+                shown = Path(rep.get("mp3") or out)
+                self.last_saved = shown
+                self.status_lbl.setText(
+                    f"완료: {shown}  ({rep['result_lufs']} LUFS, 피크 {rep['result_peak_db']} dBFS)"
+                )
                 QMessageBox.information(
                     self,
                     "믹싱 완료",
-                    f"{shown}\n\n결과 음량: {rep['result_lufs']} LUFS\n피크: {rep['result_peak_db']} dBFS\n"
-                    f"설정 리포트: {out.with_suffix('.report.txt').name}",
+                    f"저장 위치:\n{shown}\n\n결과 음량: {rep['result_lufs']} LUFS\n피크: {rep['result_peak_db']} dBFS\n"
+                    f"설정 리포트: {out.with_suffix('.report.txt')}",
                 )
             elif kind == "exported":
                 self.status_lbl.setText(f"구간 저장 완료: {data}")
