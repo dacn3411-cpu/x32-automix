@@ -86,6 +86,29 @@ def master_level_curve(mix_p: np.ndarray, strength: float = 0.5, max_db: float =
     return curve, info
 
 
+def instrument_duck_curve(vocal_p: np.ndarray, depth_db: float = 2.5,
+                          smooth_s: float = 0.6) -> tuple[np.ndarray, dict]:
+    """Gentle negative gain curve (dB) for harmonic backing instruments while vocals sing.
+
+    Opens a clear pocket underneath the singers (-depth_db) and lets keys/guitars
+    bloom back to 0 dB during intros and instrumental breaks.
+    """
+    n = len(vocal_p)
+    info = {"min_db": 0.0, "active_pct": 0.0}
+    if n < 10 or depth_db <= 0:
+        return np.zeros(n), info
+    vdb = _db(vocal_p.astype(float))
+    top = float(np.percentile(vdb, 95))
+    if top < -65.0:
+        return np.zeros(n), info
+    # Soft ramp from -24 dB to -12 dB below vocal 95th percentile -> 0..1 activity
+    act = np.clip((vdb - (top - 24.0)) / 12.0, 0.0, 1.0)
+    w = max(3, int(round(smooth_s / HOP_S)))
+    curve = -depth_db * uniform_filter1d(act, w, mode="nearest")
+    info.update(min_db=round(float(curve.min()), 1), active_pct=round(float(np.mean(act > 0.3) * 100), 1))
+    return curve, info
+
+
 def sample_gain(curve_db: np.ndarray, offset: int, n: int, hop: int) -> np.ndarray:
     """Linear gain for samples offset..offset+n-1 (frame i is centred at (i+0.5)*hop)."""
     if len(curve_db) == 0:

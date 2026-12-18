@@ -78,13 +78,45 @@ def test_voice_tailored_eq_separates_male_and_female():
 
 
 def test_bass_foundation_and_backing_vocal_targets():
-    assert ROLES["bass"].target_lu == -2.5
-    assert any(b.kind == "lowshelf" and b.gain_db > 0 for b in ROLES["bass"].eq)
-    assert ROLES["backing_vocal"].target_lu == -4.5
+    assert ROLES["bass"].target_lu == -1.0
+    assert any(b.kind == "lowshelf" and b.gain_db >= 3.0 for b in ROLES["bass"].eq)
+    assert ROLES["backing_vocal"].target_lu == -3.5
+    assert ROLES["lead_vocal"].spread > 0  # multiple lead singers separate slightly
     # Keyword false-positive fixes
     assert guess_role("SB") == "other"
     assert guess_role("FL") == "other"
     assert guess_role("Snare B") == "snare_bottom"
+
+
+def test_instrument_duck_curve_ducks_on_vocals_and_recovers():
+    from x32automix import leveling
+
+    # 3s silence (intro), 4s singing, 3s silence (outro) at 10 Hz frame rate
+    vp = np.concatenate([np.full(30, 1e-8), np.full(40, 0.1), np.full(30, 1e-8)])
+    curve, info = leveling.instrument_duck_curve(vp, depth_db=2.5)
+    assert info["min_db"] <= -2.0
+    assert float(np.mean(curve[:20])) > -0.2  # intro stays full
+    assert float(np.mean(curve[40:60])) < -2.0  # singing ducks ~-2.5 dB
+    assert float(np.mean(curve[80:])) > -0.2  # outro recovers
+
+
+def test_render_auto_detects_voice_and_ducks_harmonic_instruments(tmp_path):
+    t = np.arange(FS * 12) / FS
+    phrase = ((t >= 3.0) & (t <= 8.0)).astype(float)
+    vox = 0.25 * sum(np.sin(2 * np.pi * 390.0 * k * t) / k for k in range(1, 7)) * phrase
+    keys = 0.2 * (np.sin(2 * np.pi * 330 * t) + np.sin(2 * np.pi * 495 * t))
+    bass = 0.3 * np.sin(2 * np.pi * 65 * t)
+    sf.write(tmp_path / "vox.wav", vox, FS)
+    sf.write(tmp_path / "keys.wav", keys, FS)
+    sf.write(tmp_path / "bass.wav", bass, FS)
+    proj = Project(discover([tmp_path]))
+    analyze(proj, auto_roles=False)
+    for tr in proj.tracks:
+        tr.role = {"vox": "lead_vocal", "keys": "keys", "bass": "bass"}[tr.name]
+    assert next(tr for tr in proj.tracks if tr.name == "vox").voice is None
+    rep = render(proj, MixSettings(reverb=False), tmp_path / "out.wav")
+    assert next(tr for tr in proj.tracks if tr.name == "vox").voice == "female"
+    assert rep["auto_level"]["instrument_duck"]["min_db"] <= -2.0
 
 
 def test_expander_smooth_and_block_invariant():

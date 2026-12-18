@@ -360,6 +360,7 @@ def _auto_pans(tracks: list[Track], pr: RolePreset) -> dict[str, float]:
 
 EXPANDER_ROLES = probe.VOCAL_ROLES
 LEAD_ROLES = {"lead_vocal", "speech"}
+DUCK_ROLES = {"electric_guitar", "acoustic_guitar", "keys", "synth", "strings", "brass", "other"}
 
 
 def plan(project: Project, auto_fix: bool = True, room: bool = True, edrum: bool = False) -> dict[str, StripPlan]:
@@ -496,6 +497,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     "levels" {key: rms_db}, "block" (stereo mix ndarray, {key: rms_db} or None, stage)."""
     out_path = Path(out_path)
     fs = project.fs
+    if getattr(project, "streams", None) and any(t.role in probe.VOCAL_ROLES and t.voice is None for t in project.tracks):
+        probe.auto_voices(project)
     plans = plan(project, settings.auto_fix, settings.room, settings.edrum)
     if settings.auto_fix:
         probe.refine(project, plans, settings.edrum)
@@ -573,8 +576,9 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
         monitor("pans", {t.key: plans[t.key].pan for t in active})
         monitor("faders", {t.key: plans[t.key].fader_db for t in active})
 
-    # ---- vocal ride: per-frame gain keeping lead and backing voices audible above the band
+    # ---- vocal ride + vocal-driven harmonic instrument ducking
     ride: dict[str, np.ndarray] = {}
+    duck_curve: np.ndarray | None = None
     level_info: dict = {}
     if settings.auto_level and frame_pw:
         live = [t for t in active if np.isfinite(plans[t.key].fader_db)]
@@ -596,6 +600,13 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                 level_info.setdefault("vocal_ride", {})[t.name] = info
                 if monitor:
                     monitor("ride_plan", (t.name, info, t.key in ride))
+        if vocals_to_ride and any(t.role in DUCK_ROLES for t in live):
+            nv = min(len(power[t.key]) for t in vocals_to_ride)
+            vox_sum = np.sum([power[t.key][:nv] for t in vocals_to_ride], axis=0)
+            dc, dinfo = leveling.instrument_duck_curve(vox_sum, depth_db=2.5)
+            if dinfo["min_db"] < -0.3:
+                duck_curve = dc
+            level_info["instrument_duck"] = dinfo
 
     # ---- pass 3: mix to temp
     strips = {t.key: Strip(plans[t.key], fs, where) for t in active}
@@ -630,6 +641,7 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
         n = len(blocks[0])
         mix = np.zeros((n, 2))
         send = np.zeros(n)
+        duck_g = leveling.sample_gain(duck_curve, offset, n, hop) if duck_curve is not None else None
         for t in active:
             p = plans[t.key]
             if not np.isfinite(p.fader_db):
@@ -642,6 +654,10 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                 y = y * rg
                 if monitor:
                     tel3[t.key]["ride_db"] = float(20 * np.log10(np.mean(rg) + 1e-9))
+            elif duck_g is not None and t.role in DUCK_ROLES:
+                y = y * duck_g
+                if monitor:
+                    tel3[t.key]["ride_db"] = float(20 * np.log10(np.mean(duck_g) + 1e-9))
             if levels is not None:
                 levels[t.key] = rms_db(y)
             if write_stems and t.key in stem_files:
