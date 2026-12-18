@@ -1,0 +1,151 @@
+"""Tests for improved instrument/voice classification, vocal separation EQ, bass foundation, and DSP fixes."""
+import numpy as np
+import pytest
+import soundfile as sf
+
+from synth import FS
+from x32automix import dsp, probe
+from x32automix.engine import MixSettings, Project, Track, TrackStats, analyze, plan, render
+from x32automix.roles import ROLES, guess_role, voice_eq_for
+from x32automix.sources import discover
+
+
+def test_yin_pitch_avoids_female_octave_halving():
+    t = np.arange(int(FS * 0.06)) / FS
+    # Female voice at 410 Hz with strong harmonics and slight sub-harmonic modulation
+    w = (sum(np.sin(2 * np.pi * 410.0 * k * t) / k for k in range(1, 7))
+         * (1.0 + 0.08 * np.sin(2 * np.pi * 205.0 * t)))
+    h, f0 = probe._harmonicity(w, FS)
+    assert h > 0.75
+    assert abs(f0 - 410.0) / 410.0 < 0.03
+
+
+def test_auto_voices_with_sub_bleed(tmp_path):
+    t = np.arange(FS * 12) / FS
+    sub_bleed = 0.08 * np.sin(2 * np.pi * 55.0 * t)
+    phrase = (np.sin(2 * np.pi * t / 2.5) > -0.2).astype(float)
+    male = 0.25 * sum(np.sin(2 * np.pi * 155.0 * k * t) / k for k in range(1, 8)) * phrase + sub_bleed
+    female = 0.25 * sum(np.sin(2 * np.pi * 390.0 * k * t) / k for k in range(1, 8)) * phrase + sub_bleed
+    sf.write(tmp_path / "m_vox.wav", male, FS)
+    sf.write(tmp_path / "f_vox.wav", female, FS)
+    proj = Project(discover([tmp_path]))
+    analyze(proj, auto_roles=False)
+    for tr in proj.tracks:
+        tr.role = "lead_vocal"
+    probe.auto_voices(proj)
+    by_name = {tr.name: tr for tr in proj.tracks}
+    assert by_name["m_vox"].voice == "male" and by_name["m_vox"].voice_conf >= probe.VOICE_LOW_CONF
+    assert by_name["f_vox"].voice == "female" and by_name["f_vox"].voice_conf >= probe.VOICE_LOW_CONF
+
+
+def test_guess_voice_overlap_uses_formant_cues():
+    # 245 Hz is in the 210-300 Hz overlap zone
+    v_male, c_male = probe.guess_voice(245.0, centroid=620.0, low_ratio=0.28)
+    v_fem, c_fem = probe.guess_voice(270.0, centroid=880.0, low_ratio=0.08)
+    assert v_male == "male" and c_male >= probe.VOICE_LOW_CONF
+    assert v_fem == "female" and c_fem >= probe.VOICE_LOW_CONF
+
+
+def test_symmetric_stereo_pairing_and_mono_electric_guitar():
+    # Ch 1-2 strongly correlated (0.9), Ch 2-3 weakly correlated (0.6): only 1-2 should pair, leaving 3 mono
+    f_keys = probe.Features(500, 0.01, 0.3, 0.65, 0.04, 0.0, 0.05, 16.0, 0.95, 0.45)
+    f_egtr = probe.Features(1200, 0.0, 0.15, 0.70, 0.14, 0.01, 0.12, 14.5, 0.9, 0.55)
+    f_cym = probe.Features(8500, 0.0, 0.02, 0.18, 0.35, 0.45, 1.2, 21.0, 0.7, 0.2)
+    feats = {"1": f_keys, "2": f_keys, "3": f_egtr, "4": f_cym}
+    corr = {("1", "2"): 0.9, ("2", "3"): 0.6}
+    lufs = {"1": -20.0, "2": -20.0, "3": -20.0, "4": -22.0}
+    got = probe.classify(feats, corr, lufs)
+    assert got["1"][0] == "keys" and got["2"][0] == "keys"
+    assert got["3"][0] == "electric_guitar"
+    assert got["4"][0] == "cymbal"
+
+
+def test_voice_tailored_eq_separates_male_and_female():
+    proj = Project.__new__(Project)
+    m = Track("male_lead", 0, 0, "lead_vocal", voice="male")
+    f = Track("female_lead", 0, 1, "lead_vocal", voice="female")
+    for tr in (m, f):
+        tr.stats = TrackStats(loud_db=-12.0, noise_db=-50.0)
+    proj.tracks = [m, f]
+    proj.analyzed = True
+    pl = plan(proj, auto_fix=False)
+    pm, pf = pl[m.key], pl[f.key]
+    assert pm.hpf_hz < pf.hpf_hz  # male 85 Hz vs female 115 Hz
+    m_pres = [b.freq for b in pm.eq if b.kind == "peak" and b.gain_db > 0][0]
+    f_pres = [b.freq for b in pf.eq if b.kind == "peak" and b.gain_db > 0][0]
+    assert m_pres < f_pres  # complementary presence pockets (2.8 kHz vs 3.6 kHz)
+    assert voice_eq_for("backing_vocal", "female") is not None
+
+
+def test_bass_foundation_and_backing_vocal_targets():
+    assert ROLES["bass"].target_lu == -2.5
+    assert any(b.kind == "lowshelf" and b.gain_db > 0 for b in ROLES["bass"].eq)
+    assert ROLES["backing_vocal"].target_lu == -4.5
+    # Keyword false-positive fixes
+    assert guess_role("SB") == "other"
+    assert guess_role("FL") == "other"
+    assert guess_role("Snare B") == "snare_bottom"
+
+
+def test_expander_smooth_and_block_invariant():
+    rng = np.random.default_rng(7)
+    n = FS * 2
+    x = np.concatenate([
+        0.5 * np.sin(2 * np.pi * 440 * np.arange(n // 2) / FS),
+        0.02 * rng.standard_normal(n // 2),
+    ])
+    e1 = dsp.Expander(FS, threshold_db=-18.0, ratio=2.5, range_db=-10.0)
+    y_full = e1(x)
+    e2 = dsp.Expander(FS, threshold_db=-18.0, ratio=2.5, range_db=-10.0)
+    y_blk = np.concatenate([e2(x[i:i + 1024]) for i in range(0, n, 1024)])
+    assert np.allclose(y_full, y_blk, atol=1e-9)
+    # Loud half stays near unity, quiet half is attenuated toward -10 dB
+    assert np.std(y_full[FS // 4:FS // 2]) > 0.9 * np.std(x[FS // 4:FS // 2])
+    assert np.std(y_full[FS + FS // 2:]) < 0.5 * np.std(x[FS + FS // 2:])
+
+
+def test_gate_hysteresis_block_invariant():
+    t = np.arange(FS) / FS
+    env = 0.05 + 0.35 * (np.sin(2 * np.pi * 3 * t) > 0).astype(float)
+    x = env * np.sin(2 * np.pi * 150 * t)
+    g1 = dsp.Gate(FS, threshold_db=-16.0, hysteresis_db=3.0, hold_ms=50.0)
+    y1 = g1(x)
+    g2 = dsp.Gate(FS, threshold_db=-16.0, hysteresis_db=3.0, hold_ms=50.0)
+    y2 = np.concatenate([g2(x[i:i + 777]) for i in range(0, len(x), 777)])
+    assert np.allclose(y1, y2, atol=1e-9)
+
+
+def test_moving_singer_bleed_skipped_by_cv(tmp_path):
+    rng = np.random.default_rng(11)
+    n = FS * 40
+    dr = np.zeros(n)
+    for s in range(0, n - FS // 4, FS // 4):
+        m = FS // 5
+        t = np.arange(m) / FS
+        dr[s:s + m] += 0.6 * np.sin(2 * np.pi * 60 * t) * np.exp(-t * 20)
+    # Singer moves halfway through: bleed flips polarity in the second half
+    half = n // 2
+    leak = np.concatenate([0.3 * dr[:half], -0.3 * dr[half:]])
+    vox = 0.1 * rng.standard_normal(n) + leak
+    sf.write(tmp_path / "drums.wav", dr, FS)
+    sf.write(tmp_path / "vox.wav", vox, FS)
+    proj = Project(discover([tmp_path]))
+    analyze(proj, auto_roles=False)
+    proj.tracks[0].role, proj.tracks[1].role = "drums", "lead_vocal"
+    pl = plan(proj)
+    probe.refine(proj, pl)
+    assert pl["1:0"].debleed == []  # CV catches the time-varying transfer function
+
+
+def test_nan_samples_sanitized_on_read(tmp_path):
+    t = np.arange(FS * 2) / FS
+    x = (0.3 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    x[100] = np.nan
+    x[200] = np.inf
+    sf.write(tmp_path / "nan_vox.wav", x, FS, subtype="FLOAT")
+    proj = Project(discover([tmp_path]))
+    analyze(proj, auto_roles=False)
+    proj.tracks[0].role = "lead_vocal"
+    assert np.isfinite(proj.tracks[0].stats.loudness)
+    rep = render(proj, MixSettings(reverb=False), tmp_path / "out.wav")
+    assert np.isfinite(rep["result_lufs"])

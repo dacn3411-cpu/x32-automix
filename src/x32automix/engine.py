@@ -29,7 +29,7 @@ import soundfile as sf
 from scipy import signal
 
 from . import dsp, leveling, probe, reference
-from .roles import ROLES, EqBand, RolePreset, guess_role
+from .roles import ROLES, EqBand, RolePreset, guess_role, voice_eq_for
 from .sources import MultiReader, Stream
 
 BLOCK = 1 << 16
@@ -226,6 +226,8 @@ def analyze(project: Project, progress: ProgressFn | None = None,
     loud = [(0.0, 0)] * nt  # (energy, start frame) of the loudest block
     nper = 4096
     psd_acc = np.zeros((nper // 2 + 1, nt))
+    psd_raw = np.zeros((nper // 2 + 1, nt))
+    psd_act_n = np.zeros(nt)
     remainder = [np.zeros(0) for _ in range(nt)]
     done = 0
     t0 = time.time()
@@ -257,9 +259,15 @@ def analyze(project: Project, progress: ProgressFn | None = None,
                     st_levels[ti].append(10 * np.log10(np.maximum(ms, 1e-12)) + 3.01)
                 remainder[ti] = xx[m * st_len:]
             if n >= nper and (done // BLOCK) % 2 == 0:  # every other block is plenty for a long-term spectrum
-                _, p = signal.welch(np.stack([blocks[t.stream][:, t.channel] for t in project.tracks], axis=1),
-                                    fs=fs, nperseg=nper, axis=0, detrend=False)
-                psd_acc += p * n
+                mat = np.stack([blocks[t.stream][:, t.channel] for t in project.tracks], axis=1)
+                _, p = signal.welch(mat, fs=fs, nperseg=nper, axis=0, detrend=False)
+                psd_raw += p * n
+                # Weight spectrum toward blocks where the track is actually playing (> -55 dBFS RMS)
+                blk_rms_db = 10 * np.log10(np.mean(mat * mat, axis=0) + 1e-12)
+                active_mask = blk_rms_db > -55.0
+                if np.any(active_mask):
+                    psd_acc[:, active_mask] += p[:, active_mask] * n
+                    psd_act_n[active_mask] += n
             done += n
             if monitor:
                 monitor("analyze_block", (lv, summed))
@@ -277,7 +285,8 @@ def analyze(project: Project, progress: ProgressFn | None = None,
         s.active_ratio = float(len(active) / max(len(lv), 1))
         s.loud_db = float(np.percentile(active, 95)) if len(active) else float(np.max(lv))
         s.band_freqs = THIRD_OCT.tolist()
-        s.band_db = band_levels(freqs, psd_acc[:, ti])
+        psd_use = psd_acc[:, ti] if psd_act_n[ti] > 0 else psd_raw[:, ti]
+        s.band_db = band_levels(freqs, psd_use)
         t.stats = s
         t.loud_frame = loud[ti][1]
     if monitor:
@@ -366,18 +375,21 @@ def plan(project: Project, auto_fix: bool = True, room: bool = True, edrum: bool
         pans = _auto_pans(tracks, pr)
         for t in tracks:
             st = t.stats or TrackStats()
-            corr = hpf_level_correction_db(st, pr.hpf_hz)
+            veq = voice_eq_for(role, t.voice)
+            hpf_hz = veq[0] if veq is not None else pr.hpf_hz
+            eq_bands = list(veq[1]) if veq is not None else list(pr.eq)
+            corr = hpf_level_correction_db(st, hpf_hz)
             loud, noise = st.loud_db + corr, st.noise_db + corr
             gate_thr = None
             if pr.gate and loud - noise > 12 and not (edrum and role in probe.DRUM_ROLES):
                 gate_thr = noise + 0.5 * (loud - noise)
             comp_thr = loud - pr.comp_depth_db if np.isfinite(loud) else None
-            # vocal mics: pull the bleed between phrases down (gentle, -10 dB range)
+            # vocal mics: pull the bleed between phrases down smoothly with a soft-knee expander
             exp_thr = (noise + 0.5 * (loud - noise)
                        if auto_fix and t.auto_fix and role in EXPANDER_ROLES and loud - noise > 12 else None)
             pan = pans[t.key]
             plans[t.key] = StripPlan(
-                hpf_hz=pr.hpf_hz, lpf_hz=pr.lpf_hz, eq=list(pr.eq),
+                hpf_hz=hpf_hz, lpf_hz=pr.lpf_hz, eq=eq_bands,
                 corrective_eq=corrective_eq(st, pr), gate_thr_db=gate_thr,
                 comp_thr_db=comp_thr, comp_ratio=pr.comp_ratio,
                 comp_attack_ms=pr.comp_attack_ms, comp_release_ms=pr.comp_release_ms,
@@ -430,7 +442,8 @@ class Strip:
                         for d in p.debleed] if where else []
         self.delay = dsp.DelayLine(p.delay) if p.delay else None
         self.sign = -1.0 if p.invert else 1.0
-        self.exp = (dsp.Gate(fs, p.exp_thr_db, range_db=-10.0, attack_ms=3.0, release_ms=250.0)
+        self.exp = (dsp.Expander(fs, p.exp_thr_db, ratio=2.5, range_db=-10.0,
+                                 attack_ms=4.0, release_ms=220.0, knee_db=6.0)
                     if p.exp_thr_db is not None else None)
         self.filt = dsp.SosFilter(strip_sos(p, fs))
         self.gate = dsp.Gate(fs, p.gate_thr_db) if p.gate_thr_db is not None else None
@@ -508,6 +521,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     meters = {t.key: dsp.LoudnessMeter(fs) for t in active}
     hop = max(1, int(fs * leveling.HOP_S))
     frame_pw = {t.key: reference.FrameMeter(hop) for t in active} if settings.auto_level else {}
+    kw_sos = dsp.k_weighting_sos(fs) if settings.auto_level else None
+    kw_filt = {t.key: dsp.SosFilter(kw_sos) for t in active} if kw_sos is not None else {}
     done = 0
     with MultiReader(project.streams, start - pre) as rd:
         if pre:
@@ -526,7 +541,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                     tel[t.key] = dict(strips[t.key].tel)
                 meters[t.key].add(y)
                 if t.key in frame_pw:
-                    frame_pw[t.key].add(y * y)
+                    yk = kw_filt[t.key](y)
+                    frame_pw[t.key].add(yk * yk)
                 if monitor:
                     lv[t.key] = rms_db(y)
             if monitor:
@@ -557,19 +573,24 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
         monitor("pans", {t.key: plans[t.key].pan for t in active})
         monitor("faders", {t.key: plans[t.key].fader_db for t in active})
 
-    # ---- vocal ride: per-frame gain keeping each lead voice at its usual distance above the band
+    # ---- vocal ride: per-frame gain keeping lead and backing voices audible above the band
     ride: dict[str, np.ndarray] = {}
     level_info: dict = {}
     if settings.auto_level and frame_pw:
         live = [t for t in active if np.isfinite(plans[t.key].fader_db)]
         power = {t.key: frame_pw[t.key].result() * 10 ** (plans[t.key].fader_db / 10) for t in live}
-        lead = [t for t in live if t.role in LEAD_ROLES]
-        band = [power[t.key] for t in live if t.role not in LEAD_ROLES]
-        if lead and band:
+        vocals_to_ride = [t for t in live if t.role in probe.VOCAL_ROLES]
+        band = [power[t.key] for t in live if t.role not in probe.VOCAL_ROLES]
+        if vocals_to_ride and band:
             nfr = min(len(v) for v in band)
             band_p = np.sum([v[:nfr] for v in band], axis=0)
-            for t in lead:
-                curve, info = leveling.vocal_ride_curve(power[t.key], band_p)
+            for t in vocals_to_ride:
+                is_lead = t.role in LEAD_ROLES
+                curve, info = leveling.vocal_ride_curve(
+                    power[t.key], band_p,
+                    max_boost_db=leveling.VOCAL_MAX_BOOST_DB if is_lead else 3.5,
+                    max_cut_db=leveling.VOCAL_MAX_CUT_DB if is_lead else 4.5,
+                )
                 if info["target_diff_db"] is not None and (info["max_db"] > 0.4 or info["min_db"] < -0.4):
                     ride[t.key] = curve
                 level_info.setdefault("vocal_ride", {})[t.name] = info
@@ -642,7 +663,7 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     try:
         try:
             for t in active:
-                if stem_dir is not None:
+                if stem_dir is not None and np.isfinite(plans[t.key].fader_db):
                     safe = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in t.name).strip() or "track"
                     sp = stem_dir / f"{number[t.key]:02d}_{safe}.wav"
                     stem_paths.append(sp)
