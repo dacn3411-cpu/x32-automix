@@ -36,8 +36,9 @@ def _fill(curve: np.ndarray, valid: np.ndarray) -> np.ndarray:
 
 
 def vocal_ride_curve(vocal_p: np.ndarray, band_p: np.ndarray,
-                     smooth_s: float = 3.0) -> tuple[np.ndarray, dict]:
-    """Gain (dB per frame) for one lead voice. `vocal_p`/`band_p`: power per frame after faders."""
+                     smooth_s: float = 3.0, max_boost_db: float = VOCAL_MAX_BOOST_DB,
+                     max_cut_db: float = VOCAL_MAX_CUT_DB) -> tuple[np.ndarray, dict]:
+    """Gain (dB per frame) for one vocal track. `vocal_p`/`band_p`: power per frame after faders."""
     n = min(len(vocal_p), len(band_p))
     info = {"target_diff_db": None, "min_db": 0.0, "max_db": 0.0}
     if n < 20:
@@ -58,7 +59,7 @@ def vocal_ride_curve(vocal_p: np.ndarray, band_p: np.ndarray,
     target = float(np.median(diff[valid]))
     need = target - diff
     need = np.sign(need) * np.maximum(np.abs(need) - DEADBAND_DB, 0.0)
-    need = np.clip(need, -VOCAL_MAX_CUT_DB, VOCAL_MAX_BOOST_DB)
+    need = np.clip(need, -max_cut_db, max_boost_db)
     curve = uniform_filter1d(_fill(need, valid), w, mode="nearest")
     info.update(target_diff_db=round(target, 1), min_db=round(float(curve.min()), 1),
                 max_db=round(float(curve.max()), 1))

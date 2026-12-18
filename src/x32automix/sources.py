@@ -205,6 +205,8 @@ class StreamReader:
         got = 0
         while got < n and self.fh is not None:
             d = self.fh.read(n - got, dtype="float64", always_2d=True)
+            if len(d) and not np.isfinite(d).all():
+                d = np.nan_to_num(d, nan=0.0, posinf=0.0, neginf=0.0)
             out[got:got + len(d)] = d
             got += len(d)
             if got < n:  # end of this file -> next one

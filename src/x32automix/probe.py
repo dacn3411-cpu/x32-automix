@@ -32,7 +32,7 @@ VOCAL_ROLES = {"lead_vocal", "backing_vocal", "speech"}
 # clean line-level / electronic sources that can serve as a bleed reference
 REF_ROLES = ("drums", "bass", "keys", "synth", "strings")
 # roles where two mics on one source are common and must line up
-ALIGN_ROLES = {"kick", "kick_out", "snare", "snare_bottom", "tom", "bass", "acoustic_guitar", "electric_guitar"}
+ALIGN_ROLES = {"kick", "kick_out", "snare", "snare_bottom", "bass"}
 # different roles that are two mics on one source: they are aligned (and polarity-checked) together
 ALIGN_GROUP = {"kick_out": "kick", "snare_bottom": "snare"}
 DRUM_ROLES = {"kick", "kick_out", "snare", "snare_bottom", "hihat", "tom", "cymbal", "overhead", "drums", "room"}
@@ -78,21 +78,47 @@ class Features:
 
 
 def _harmonicity(w: np.ndarray, fs: float) -> tuple[float, float] | None:
-    """(autocorrelation peak 70-800 Hz, pitch in Hz at that peak)."""
-    w = w - w.mean()
+    """(periodicity 0..1, fundamental pitch in Hz) via YIN CMNDF (70-800 Hz).
+
+    Selecting the first strong CMNDF dip prevents octave-halving errors where
+    a female singing voice (~400 Hz) would otherwise lock onto 2*T0 (~200 Hz).
+    """
+    w = np.asarray(w, dtype=np.float64)
+    w = w - np.mean(w)
     n = len(w)
-    spec = np.fft.rfft(w, 2 * n)
-    ac = np.fft.irfft(spec * np.conj(spec))[:n]
-    if ac[0] <= 0:
+    hi = min(int(fs / 70), n // 2)
+    lo = max(2, int(fs / 800))
+    if hi <= lo + 2 or float(np.dot(w, w)) <= 1e-24:
         return None
-    ac = ac / ac[0]
-    lo = int(fs / 800)
-    seg = ac[lo:int(fs / 70)]
-    i = int(np.argmax(seg))
-    return float(seg[i]), fs / (lo + i)
+    W = n - hi
+    sq = np.concatenate([[0.0], np.cumsum(w * w)])
+    e0 = sq[W]
+    et = sq[W:W + hi + 1] - sq[:hi + 1]
+    nfft = 1 << (n + W - 1).bit_length()
+    xcorr = np.fft.irfft(np.conj(np.fft.rfft(w[:W], nfft)) * np.fft.rfft(w, nfft), nfft)[:hi + 1]
+    d = np.maximum(e0 + et - 2.0 * xcorr, 0.0)
+    d[0] = 0.0
+    cs = np.cumsum(d[1:])
+    cmndf = np.ones(hi + 1)
+    cmndf[1:] = d[1:] * np.arange(1, hi + 1) / np.maximum(cs, 1e-30)
+    seg = cmndf[lo:hi]
+    below = np.flatnonzero(seg < 0.25)
+    if len(below):
+        i = int(below[0])
+        while i + 1 < len(seg) and seg[i + 1] <= seg[i]:
+            i += 1
+    else:
+        i = int(np.argmin(seg))
+    tau = float(lo + i)
+    if 0 < i < len(seg) - 1:
+        y0, y1, y2 = seg[i - 1], seg[i], seg[i + 1]
+        denom = y0 - 2.0 * y1 + y2
+        if abs(denom) > 1e-12:
+            tau += float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5))
+    return float(np.clip(1.0 - seg[i], 0.0, 1.0)), float(fs / max(tau, 1.0))
 
 
-def measure(project: "Project", only: set[str] | None = None
+def measure(project: "Project", only: set[str] | None = None, vocal_pitch: bool = False
             ) -> tuple[dict[str, Features], dict[tuple[str, str], float]]:
     """Features of every used track (or only those keys), and correlation of adjacent channel pairs."""
     fs = project.fs
@@ -109,6 +135,7 @@ def measure(project: "Project", only: set[str] | None = None
     by_pos = {(t.stream, t.channel): t.key for t in used}
     pairs = [(t.key, by_pos[(t.stream, t.channel + 1)]) for t in used if (t.stream, t.channel + 1) in by_pos]
     pacc = {p: np.zeros(3) for p in pairs}
+    vp_sos = signal.butter(2, [75.0, min(1400.0, fs * 0.45)], "bandpass", fs=fs, output="sos") if vocal_pitch else None
     total_n = 0
     freqs = None
     for seg in excerpts(project, keys):
@@ -118,13 +145,14 @@ def measure(project: "Project", only: set[str] | None = None
             psd[k] = psd[k] + p * n
             peak[k] = max(peak[k], float(np.max(np.abs(v))) if n else 0.0)
             ss[k] += float(np.sum(v ** 2))
+            v_pitch = signal.sosfilt(vp_sos, v) if vp_sos is not None and n >= fr else v
             m = n // fr
             if m:
                 e = np.sqrt(np.mean(v[: m * fr].reshape(m, fr) ** 2, axis=1)) + 1e-9
                 energies[k].append(e)
                 onsets[k] += int(np.sum(np.diff(20 * np.log10(e)) > 9))
                 for i in np.argsort(e)[-12:]:  # a few loud 60 ms windows per excerpt
-                    w = v[i * fr:(i + 3) * fr]
+                    w = v_pitch[i * fr:(i + 3) * fr]
                     if len(w) == 3 * fr:
                         loud_windows[k].append((float(e[i]), w))
         for a, b in pairs:
@@ -169,10 +197,10 @@ def classify(feats: dict[str, Features], corr: dict[tuple[str, str], float],
     classifier) once more labelled recordings exist.
     """
     partner: dict[str, str] = {}
-    for (a, b), r in corr.items():
-        if r >= 0.5:
-            partner.setdefault(a, b)
-            partner.setdefault(b, a)
+    for (a, b), r in sorted(corr.items(), key=lambda kv: -kv[1]):
+        if r >= 0.5 and a not in partner and b not in partner:
+            partner[a] = b
+            partner[b] = a
     finite = [v for k, v in lufs.items() if k in feats and np.isfinite(v)]
     top = max(finite) if finite else 0.0
     out: dict[str, tuple[str, float, str]] = {}
@@ -191,7 +219,10 @@ def classify(feats: dict[str, Features], corr: dict[tuple[str, str], float],
             elif lowsh >= 0.6:
                 out[k] = ("kick", 0.75, "잦은 타격 + 저역 위주")
             elif f.air >= 0.35:
-                out[k] = ("hihat", 0.7, "잦은 타격 + 6 kHz 이상 위주")
+                if f.onset_rate >= 1.5:
+                    out[k] = ("hihat", 0.7, "잦은 타격 + 6 kHz 이상 위주")
+                else:
+                    out[k] = ("cymbal", 0.6, "간헐적 타격 + 6 kHz 이상 위주(심벌 스팟)")
             elif f.pres + f.air >= 0.25:
                 out[k] = ("snare", 0.6, "잦은 타격 + 고역 성분")
             else:
@@ -214,6 +245,11 @@ def classify(feats: dict[str, Features], corr: dict[tuple[str, str], float],
                 out[k] = ("keys", 0.4, "스테레오 짝(악기 추정)")
         elif f.harmonicity < 0.7 and f.crest_db >= 18 and f.onset_rate > 0.03:
             out[k] = ("acoustic_guitar", 0.5, "스트로크 같은 규칙적 어택 + 화음")
+        elif (f.mid + f.pres >= 0.65 and f.low <= 0.35 and 350 <= f.centroid <= 3500
+              and f.harmonicity < 0.78 and f.crest_db < 18):
+            out[k] = ("electric_guitar", 0.5, "중역 중심 + 앰프 컴프레션 특성(일렉기타 추정)")
+        elif f.harmonicity < 0.55 and f.low + f.mid >= 0.8 and f.crest_db < 18:
+            out[k] = ("keys", 0.45, "화음/지속음 + 넓은 대역(모노 건반 추정)")
         else:
             out[k] = ("other", 0.3, "판별 규칙에 맞지 않음")
     # a stereo pair (keys L/R, room L/R ...) is one source: give both halves the surer guess
@@ -252,8 +288,9 @@ FEMALE_MIN_HZ = 300.0
 VOICE_LOW_CONF = 0.6  # below this the GUI asks the user to listen
 
 
-def guess_voice(f0: float) -> tuple[str | None, float]:
-    """("male" | "female" | None, confidence) from a median pitch in Hz."""
+def guess_voice(f0: float, *, centroid: float | None = None,
+                low_ratio: float | None = None) -> tuple[str | None, float]:
+    """("male" | "female" | None, confidence) from median pitch (+ optional formant cues)."""
     if f0 <= 0:
         return None, 0.0
     if f0 < MALE_MAX_HZ:
@@ -261,7 +298,16 @@ def guess_voice(f0: float) -> tuple[str | None, float]:
     if f0 > FEMALE_MIN_HZ:
         return "female", min(0.9, 0.6 + (f0 - FEMALE_MIN_HZ) / 100)
     mid = (MALE_MAX_HZ + FEMALE_MIN_HZ) / 2
-    return ("male" if f0 < mid else "female"), 0.4
+    pitch_male = f0 < mid
+    if centroid is not None and low_ratio is not None:
+        # Formant/chest cue in the 210-300 Hz overlap zone (high tenor vs alto)
+        male_cue = low_ratio >= 0.22 and centroid < 740.0
+        female_cue = low_ratio <= 0.12 and centroid >= 780.0
+        if male_cue and not female_cue:
+            return "male", (0.62 if pitch_male else 0.5)
+        if female_cue and not male_cue:
+            return "female", (0.62 if not pitch_male else 0.5)
+    return ("male" if pitch_male else "female"), 0.4
 
 
 def auto_voices(project: "Project") -> None:
@@ -269,10 +315,10 @@ def auto_voices(project: "Project") -> None:
     todo = {t.key: t for t in project.tracks if t.role in VOCAL_ROLES and t.voice is None}
     if not todo:
         return
-    feats, _ = measure(project, set(todo))
+    feats, _ = measure(project, set(todo), vocal_pitch=True)
     for k, f in feats.items():
         t = todo[k]
-        t.voice, t.voice_conf = guess_voice(f.f0)
+        t.voice, t.voice_conf = guess_voice(f.f0, centroid=f.centroid, low_ratio=f.low)
         t.voice_f0 = f.f0 or None
         if t.role == "speech":  # pitch limits are for singing; always confirm a speaker
             t.voice_conf = min(t.voice_conf, 0.4)
@@ -375,6 +421,17 @@ def _debleed(k, ref_units, segs, plan, fs) -> None:
         x = [sum(s[r].astype(np.float64) for r in rkeys) for s in segs]
         if not any(np.any(v) for v in x):
             continue
+        # Out-of-sample stability check: if the singer moved between excerpts, a static
+        # FIR would add comb-filtering instead of removing bleed, so skip it.
+        if len(y) >= 4:
+            half = len(y) // 2
+            h_cv = _wiener(np.concatenate(x[:half]), np.concatenate(y[:half]), fs)
+            val_mic = sum(float(np.dot(v, v)) for v in y[half:])
+            val_after = sum(float(np.dot(yi - signal.oaconvolve(xi, h_cv)[: len(xi)],
+                                         yi - signal.oaconvolve(xi, h_cv)[: len(xi)]))
+                            for xi, yi in zip(x[half:], y[half:]))
+            if val_mic <= 0 or val_after >= val_mic:
+                continue
         xc, yc = np.concatenate(x), np.concatenate(y)
         h = _wiener(xc, yc, fs)
         est = [signal.oaconvolve(xi, h)[: len(xi)] for xi in x]

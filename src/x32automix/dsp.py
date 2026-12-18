@@ -175,19 +175,80 @@ class Compressor:
 
 
 class Gate:
-    """Expander/gate for toms etc. Opens fast, closes slowly."""
+    """Gate for toms etc. Opens fast, holds briefly, closes slowly with hysteresis."""
 
-    def __init__(self, fs, threshold_db, range_db=-25.0, attack_ms=0.5, release_ms=150.0):
+    def __init__(self, fs, threshold_db, range_db=-25.0, attack_ms=0.5, release_ms=150.0,
+                 hysteresis_db=3.0, hold_ms=60.0):
         self.thr = threshold_db
+        self.close_thr = threshold_db - max(0.0, hysteresis_db)
+        self.hold_n = max(0, int(round(fs * hold_ms / 1000.0)))
         self.floor = db_to_lin(range_db)
         self.det = OnePole(fs, 2.0)
+        self.smooth = AttackRelease(fs, attack_ms, release_ms, init=0.0)
+        self._is_open = False
+        self._hold_left = 0
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        level = 10 * np.log10(np.maximum(self.det(x ** 2), EPS)) + 3.01
+        n = len(level)
+        target = np.empty(n, dtype=np.float64)
+        # Fast vectorized paths when entire block is clearly above open or below close
+        if self._is_open and np.all(level >= self.close_thr):
+            target.fill(1.0)
+            self._hold_left = self.hold_n
+        elif not self._is_open and np.all(level <= self.thr):
+            target.fill(0.0)
+        else:
+            is_open = self._is_open
+            hold_left = self._hold_left
+            thr, close_thr, hold_n = self.thr, self.close_thr, self.hold_n
+            for i in range(n):
+                lv = level[i]
+                if lv > thr:
+                    is_open = True
+                    hold_left = hold_n
+                elif is_open:
+                    if lv >= close_thr:
+                        hold_left = hold_n
+                    elif hold_left > 0:
+                        hold_left -= 1
+                    else:
+                        is_open = False
+                target[i] = 1.0 if is_open else 0.0
+            self._is_open = is_open
+            self._hold_left = hold_left
+        g = self.smooth(target)
+        return x * (self.floor + (1 - self.floor) * g)
+
+
+class Expander:
+    """Soft-knee downward expander for vocal mics: gently lowers bleed without chopping quiet phrases."""
+
+    def __init__(self, fs, threshold_db, ratio=2.5, range_db=-10.0,
+                 attack_ms=4.0, release_ms=220.0, knee_db=6.0, rms_ms=8.0):
+        self.thr = threshold_db
+        self.ratio = max(ratio, 1.0)
+        self.range_db = min(range_db, -0.1)
+        self.knee = max(knee_db, 0.0)
+        self.det = OnePole(fs, rms_ms)
         self.smooth = AttackRelease(fs, attack_ms, release_ms, init=0.0)
 
     def __call__(self, x: np.ndarray) -> np.ndarray:
         level = 10 * np.log10(np.maximum(self.det(x ** 2), EPS)) + 3.01
-        target = (level > self.thr).astype(np.float64)
-        g = self.smooth(target)
-        return x * (self.floor + (1 - self.floor) * g)
+        under = self.thr - level
+        slope = self.ratio - 1.0
+        if self.knee <= 0:
+            gr = np.maximum(under, 0.0) * slope
+        else:
+            k = self.knee / 2.0
+            gr = np.where(under <= -k, 0.0,
+                          np.where(under >= k, under * slope, slope * (under + k) ** 2 / (2.0 * self.knee)))
+        max_att = -self.range_db
+        gr = np.minimum(gr, max_att)
+        # 1.0 = fully open (0 dB GR), 0.0 = fully attenuated (range_db); fast open, smooth close
+        open_amt = 1.0 - gr / max_att
+        open_smooth = self.smooth(open_amt)
+        return x * db_to_lin((1.0 - open_smooth) * self.range_db)
 
 
 class TruePeak:

@@ -60,10 +60,10 @@ _add(RolePreset("lead_vocal", "리드 보컬", hpf_hz=90,
                 comp_ratio=3.5, comp_depth_db=9, comp_attack_ms=5, comp_release_ms=120,
                 target_lu=0.0, share_factor=0.5, spread=0.0, reverb_send_db=-17))
 _add(RolePreset("backing_vocal", "코러스/백보컬", hpf_hz=120,
-                eq=(EqBand("peak", 300, -3.0, 1.0), EqBand("peak", 3200, -1.5, 1.0),
-                    EqBand("highshelf", 9000, 2.0, 0.7)),
+                eq=(EqBand("peak", 300, -3.0, 1.0), EqBand("peak", 3200, -1.0, 1.0),
+                    EqBand("peak", 5000, 1.5, 1.0), EqBand("highshelf", 9500, 1.5, 0.7)),
                 comp_ratio=4.0, comp_depth_db=9, comp_attack_ms=5, comp_release_ms=120,
-                target_lu=-6.0, share_factor=0.5, spread=0.8, reverb_send_db=-12))
+                target_lu=-4.5, share_factor=0.5, spread=0.75, reverb_send_db=-13))
 _add(RolePreset("speech", "말씀/스피치(MC)", hpf_hz=100,
                 eq=(EqBand("peak", 250, -2.0, 1.0), EqBand("peak", 3000, 1.5, 1.0)),
                 comp_ratio=3.0, comp_depth_db=10, comp_attack_ms=8, comp_release_ms=150,
@@ -109,13 +109,13 @@ _add(RolePreset("room", "룸/앰비언스", hpf_hz=120,
                 comp_ratio=2.0, comp_depth_db=4, target_lu=-18.0, spread=0.9,
                 adaptive_eq=False))
 _add(RolePreset("bass", "베이스", hpf_hz=35, lpf_hz=8000,
-                eq=(EqBand("peak", 80, 1.5, 1.0), EqBand("peak", 250, -2.5, 1.2),
-                    EqBand("peak", 800, 1.5, 1.0)),
-                comp_ratio=4.0, comp_depth_db=10, comp_attack_ms=20, comp_release_ms=150,
-                target_lu=-4.0, share_factor=0.5, reverb_send_db=None))
+                eq=(EqBand("lowshelf", 75, 2.5, 0.7), EqBand("peak", 240, -2.5, 1.2),
+                    EqBand("peak", 750, 1.5, 1.0)),
+                comp_ratio=4.5, comp_depth_db=10, comp_attack_ms=18, comp_release_ms=140,
+                target_lu=-2.5, share_factor=0.5, reverb_send_db=None))
 _add(RolePreset("electric_guitar", "일렉기타", hpf_hz=100, lpf_hz=11000,
                 eq=(EqBand("peak", 350, -2.0, 1.0), EqBand("peak", 2800, -2.5, 1.0)),
-                comp_ratio=2.0, comp_depth_db=4, target_lu=-8.0, spread=0.7,
+                comp_ratio=2.5, comp_depth_db=5, target_lu=-8.0, spread=0.7,
                 reverb_send_db=-20))
 _add(RolePreset("acoustic_guitar", "어쿠스틱기타", hpf_hz=110,
                 eq=(EqBand("peak", 250, -3.0, 1.0), EqBand("peak", 2800, -2.5, 1.0), EqBand("highshelf", 8000, 2.0, 0.7)),
@@ -123,7 +123,7 @@ _add(RolePreset("acoustic_guitar", "어쿠스틱기타", hpf_hz=110,
                 reverb_send_db=-18))
 _add(RolePreset("keys", "건반/피아노", hpf_hz=90,
                 eq=(EqBand("peak", 300, -1.5, 1.0), EqBand("peak", 2800, -2.5, 1.0), EqBand("highshelf", 8000, 1.0, 0.7)),
-                comp_ratio=2.0, comp_depth_db=4, target_lu=-8.0, spread=0.8,
+                comp_ratio=2.5, comp_depth_db=5, target_lu=-8.0, spread=0.8,
                 reverb_send_db=-18))
 _add(RolePreset("synth", "신스/패드", hpf_hz=100,
                 eq=(EqBand("peak", 300, -1.5, 1.0), EqBand("peak", 2800, -2.5, 1.0)),
@@ -149,6 +149,33 @@ ROLE_KEYS = list(ROLES.keys())
 LABEL_TO_KEY = {p.label: p.key for p in ROLES.values()}
 
 
+def voice_eq_for(role: str, voice: str | None) -> tuple[float | None, tuple[EqBand, ...]] | None:
+    """Voice-tailored (hpf_hz, eq_bands) so male and female voices sit in complementary pockets.
+
+    Male voices get presence at 2.8 kHz and mud cleanup at 240 Hz; female voices
+    get presence at 3.6 kHz and higher HPF so simultaneous singers separate cleanly.
+    """
+    if voice == "male":
+        if role == "lead_vocal":
+            return 85.0, (EqBand("peak", 240, -2.5, 1.2), EqBand("peak", 2800, 2.5, 1.1),
+                          EqBand("highshelf", 10000, 1.5, 0.7))
+        if role == "backing_vocal":
+            return 110.0, (EqBand("peak", 240, -3.0, 1.1), EqBand("peak", 2800, -1.0, 1.1),
+                           EqBand("peak", 4800, 1.5, 1.0), EqBand("highshelf", 9500, 1.5, 0.7))
+        if role == "speech":
+            return 85.0, (EqBand("peak", 220, -2.5, 1.1), EqBand("peak", 2800, 2.0, 1.0))
+    elif voice == "female":
+        if role == "lead_vocal":
+            return 115.0, (EqBand("peak", 350, -2.0, 1.2), EqBand("peak", 3600, 2.5, 1.1),
+                           EqBand("highshelf", 11000, 1.5, 0.7))
+        if role == "backing_vocal":
+            return 140.0, (EqBand("peak", 350, -2.5, 1.1), EqBand("peak", 3600, -1.0, 1.1),
+                           EqBand("peak", 5500, 1.5, 1.0), EqBand("highshelf", 10500, 1.5, 0.7))
+        if role == "speech":
+            return 115.0, (EqBand("peak", 320, -2.0, 1.1), EqBand("peak", 3400, 1.5, 1.0))
+    return None
+
+
 # Keyword table used to guess roles from file / channel names, checked in
 # order. Vocal words come first so "Gtr Vox" / "기타 보컬" stay vocals; the
 # generic words "lead" / "back" come last so "Lead Guitar", "Lead Synth" and
@@ -160,7 +187,7 @@ _GUESS = [
     ("lead_vocal", ["vox", "vocal", "vo", "보컬", "싱어", "인도"]),
     ("speech", ["speech", "mc", "pastor", "talk", "sermon", "설교", "말씀", "사회", "목사", "강의"]),
     ("snare_bottom", ["snare bot", "snare btm", "snare b", "snr bot", "snr btm", "snr b", "sn bot", "sn btm",
-                      "sn b", "sb", "snare down", "snare under", "스네어 바텀", "스네어 하단", "스네어 아래", "스네어바텀"]),
+                      "sn b", "snare down", "snare under", "스네어 바텀", "스네어 하단", "스네어 아래", "스네어바텀"]),
     ("kick_out", ["kick out", "kick sub", "kick sp", "kickout", "kicksub", "kick outside", "kik out", "bd out",
                   "bd sub", "킥 아웃", "킥아웃", "킥 서브", "킥서브"]),
     ("kick", ["kick", "kik", "bd", "bassdrum", "bass drum", "킥"]),
@@ -176,7 +203,7 @@ _GUESS = [
     ("electric_guitar", ["gtr", "guitar", "egt", "eg", "일렉", "기타"]),
     ("keys", ["key", "keys", "piano", "pno", "pf", "rhodes", "organ", "건반", "피아노", "오르간"]),
     ("synth", ["synth", "pad", "syn", "신스", "패드"]),
-    ("brass", ["sax", "tp", "trumpet", "tb", "trombone", "brass", "horn", "flute", "fl", "색소폰", "트럼펫", "관악"]),
+    ("brass", ["sax", "tp", "trumpet", "tb", "trombone", "brass", "horn", "flute", "플룻", "색소폰", "트럼펫", "관악"]),
     ("strings", ["vn", "violin", "vc", "cello", "viola", "string", "바이올린", "첼로", "현악"]),
     ("percussion", ["perc", "conga", "cajon", "shaker", "퍼커션", "카혼", "젬베"]),
     ("backing_vocal", ["=back"]),
