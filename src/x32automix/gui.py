@@ -1414,33 +1414,41 @@ def _build_qt_app():
             row3.setSpacing(6)
             lbl_inc = QLabel("믹싱 포함:")
             lbl_inc.setObjectName("Muted")
-            btn_inc_all = QPushButton("전체 선택")
-            btn_inc_all.clicked.connect(lambda: self._select_mix_tracks("all"))
-            btn_inc_none = QPushButton("전체 해제")
-            btn_inc_none.clicked.connect(lambda: self._select_mix_tracks("none"))
-            btn_inc_vox = QPushButton("보컬만")
-            btn_inc_vox.clicked.connect(lambda: self._select_mix_tracks("vocals"))
-            btn_inc_inst = QPushButton("악기만 (MR)")
-            btn_inc_inst.clicked.connect(lambda: self._select_mix_tracks("instruments"))
+            self.btn_inc_all = QPushButton("전체 선택")
+            self.btn_inc_all.setCheckable(True)
+            self.btn_inc_all.clicked.connect(lambda: self._select_mix_tracks("all"))
+            self.btn_inc_none = QPushButton("전체 해제")
+            self.btn_inc_none.setCheckable(True)
+            self.btn_inc_none.clicked.connect(lambda: self._select_mix_tracks("none"))
+            self.btn_inc_vox = QPushButton("보컬만")
+            self.btn_inc_vox.setCheckable(True)
+            self.btn_inc_vox.clicked.connect(lambda: self._select_mix_tracks("vocals"))
+            self.btn_inc_inst = QPushButton("악기만 (MR)")
+            self.btn_inc_inst.setCheckable(True)
+            self.btn_inc_inst.clicked.connect(lambda: self._select_mix_tracks("instruments"))
             self.cb_focus_boost = QComboBox()
             self.cb_focus_boost.addItems(list(FOCUS_BOOSTS.keys()))
             self.cb_focus_boost.setCurrentIndex(1)  # default +3 dB
+            self.cb_focus_boost.setEnabled(False)
             self.cb_focus_boost.setToolTip("★ 강조로 지정한 트랙에 적용할 부스트 세기")
-            btn_clear_focus = QPushButton("★ 해제")
-            btn_clear_focus.clicked.connect(self._clear_focus_tracks)
-            for b in (btn_inc_all, btn_inc_none, btn_inc_vox, btn_inc_inst, btn_clear_focus):
+            self.btn_clear_focus = QPushButton("강조 없음")
+            self.btn_clear_focus.setEnabled(False)
+            self.btn_clear_focus.clicked.connect(self._clear_focus_tracks)
+            for b in (self.btn_inc_all, self.btn_inc_none, self.btn_inc_vox, self.btn_inc_inst):
+                b.setObjectName("ModeBtn")
                 self._register_action(b)
+            self._register_action(self.btn_clear_focus)
             self.lbl_mix_sel = QLabel("")
             self.lbl_mix_sel.setObjectName("SessionPill")
             self.lbl_mix_sel.setStyleSheet("padding: 2px 8px; font-size: 11px;")
             row3.addWidget(lbl_inc)
-            row3.addWidget(btn_inc_all)
-            row3.addWidget(btn_inc_none)
-            row3.addWidget(btn_inc_vox)
-            row3.addWidget(btn_inc_inst)
+            row3.addWidget(self.btn_inc_all)
+            row3.addWidget(self.btn_inc_none)
+            row3.addWidget(self.btn_inc_vox)
+            row3.addWidget(self.btn_inc_inst)
             row3.addSpacing(8)
             row3.addWidget(self.cb_focus_boost)
-            row3.addWidget(btn_clear_focus)
+            row3.addWidget(self.btn_clear_focus)
             row3.addStretch()
             row3.addWidget(self.lbl_mix_sel)
             sb_l.addLayout(row3)
@@ -1494,7 +1502,7 @@ def _build_qt_app():
             self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
 
             hh = self.table.horizontalHeader()
-            widths = [44, 44, 36, 155, 145, 54, 60, 64, 66, 56, 88, 78]
+            widths = [54, 54, 34, 150, 140, 52, 58, 62, 64, 54, 86, 76]
             for i, w in enumerate(widths):
                 self.table.setColumnWidth(i, w)
                 mode = QHeaderView.ResizeMode.Stretch if COLS[i] == "name" else QHeaderView.ResizeMode.Interactive
@@ -1616,8 +1624,10 @@ def _build_qt_app():
             str_row.addWidget(self.sld_ref, 1)
             str_row.addWidget(self.lbl_ref_pct)
             m_l.addLayout(str_row)
+            self.sld_ref.setEnabled(False)
             self.chk_ref_loud = QCheckBox("레퍼런스의 음량도 맞추기")
             self.chk_ref_loud.setChecked(True)
+            self.chk_ref_loud.setEnabled(False)
             m_l.addWidget(self.chk_ref_loud)
             self.ref_profile = None
             self.btn_ref_file.clicked.connect(self._pick_reference)
@@ -2463,16 +2473,28 @@ def _build_qt_app():
                 elif mode == "instruments" and t.role in VOCAL_ROLES:
                     self._excluded_keys.add(t.key)
             self._refresh_table()
+            labels = {"all": "전체 트랙 선택", "none": "전체 트랙 해제",
+                      "vocals": "보컬 트랙만 선택", "instruments": "악기 트랙만(MR) 선택"}
+            self.status_lbl.setText(f"믹싱 대상 변경: {labels.get(mode, mode)}")
 
         def _clear_focus_tracks(self):
             if not self.project or self._busy():
                 return
             self._focus_keys.clear()
             self._refresh_table()
+            self.status_lbl.setText("트랙 강조(★)를 모두 해제했습니다.")
 
         def _update_mix_selection_badge(self):
             if not self.project:
                 self.lbl_mix_sel.setText("")
+                for b in (self.btn_inc_all, self.btn_inc_none, self.btn_inc_vox, self.btn_inc_inst):
+                    b.setChecked(False)
+                self.cb_focus_boost.setEnabled(False)
+                self.btn_clear_focus.setEnabled(False)
+                self.btn_clear_focus.setText("강조 없음")
+                self.btn_clear_focus.setObjectName("")
+                self.btn_clear_focus.style().unpolish(self.btn_clear_focus)
+                self.btn_clear_focus.style().polish(self.btn_clear_focus)
                 return
             usable = [t for t in self.project.tracks if t.role != "unused"]
             chosen = [t for t in usable if t.key not in self._excluded_keys]
@@ -2482,7 +2504,18 @@ def _build_qt_app():
             roles = {t.role for t in chosen}
             has_v = bool(roles & VOCAL_ROLES)
             has_i = bool(roles - VOCAL_ROLES)
-            if not chosen:
+            all_vox = [t for t in usable if t.role in VOCAL_ROLES]
+            all_inst = [t for t in usable if t.role not in VOCAL_ROLES]
+            is_all = len(chosen) == len(usable)
+            is_none = len(chosen) == 0
+            is_vox = bool(chosen) and bool(all_vox) and len(chosen) == len(all_vox) and has_v and not has_i
+            is_inst = bool(chosen) and bool(all_inst) and len(chosen) == len(all_inst) and has_i and not has_v
+            self.btn_inc_all.setChecked(is_all)
+            self.btn_inc_none.setChecked(is_none)
+            self.btn_inc_vox.setChecked(is_vox)
+            self.btn_inc_inst.setChecked(is_inst)
+
+            if is_none:
                 tag = "선택 없음"
             elif has_v and not has_i:
                 tag = "보컬만 맞춤"
@@ -2493,7 +2526,14 @@ def _build_qt_app():
             else:
                 tag = "전체 믹스"
             focused = [t for t in chosen if t.key in self._focus_keys]
-            ftag = f" · ★ {len(focused)}개 강조" if focused else ""
+            has_focus = bool(focused)
+            self.cb_focus_boost.setEnabled(has_focus and not self._busy())
+            self.btn_clear_focus.setEnabled(has_focus and not self._busy())
+            self.btn_clear_focus.setText(f"★ 해제 ({len(focused)})" if has_focus else "강조 없음")
+            self.btn_clear_focus.setObjectName("WarnBtn" if has_focus else "")
+            self.btn_clear_focus.style().unpolish(self.btn_clear_focus)
+            self.btn_clear_focus.style().polish(self.btn_clear_focus)
+            ftag = f" · ★ {len(focused)}개 강조" if has_focus else ""
             self.lbl_mix_sel.setText(f"선택 {len(chosen)}/{len(usable)} · {tag}{ftag}")
 
         def _on_cell_clicked(self, row: int, col: int):
@@ -2508,14 +2548,18 @@ def _build_qt_app():
             if cname == "mix":
                 if t.key in self._excluded_keys:
                     self._excluded_keys.remove(t.key)
+                    self.status_lbl.setText(f"믹싱 포함: {t.name}")
                 else:
                     self._excluded_keys.add(t.key)
+                    self.status_lbl.setText(f"믹싱 제외: {t.name}")
             elif cname == "focus":
                 if t.key in self._focus_keys:
                     self._focus_keys.remove(t.key)
+                    self.status_lbl.setText(f"강조 해제: {t.name}")
                 else:
                     self._focus_keys.add(t.key)
                     self._excluded_keys.discard(t.key)  # starring a track also includes it
+                    self.status_lbl.setText(f"★ 강조 적용: {t.name}")
             self._refresh_table()
 
         def _refresh_table(self):
@@ -2544,8 +2588,8 @@ def _build_qt_app():
                 is_excluded = (not is_unused) and (t.key in self._excluded_keys)
                 is_focused = (not is_unused) and (not is_excluded) and (t.key in self._focus_keys)
                 is_unsure = _unsure(t)
-                mix_txt = "—" if is_unused else ("☐" if is_excluded else "☑")
-                focus_txt = "—" if is_unused else ("★" if is_focused else "☆")
+                mix_txt = "—" if is_unused else ("제외" if is_excluded else "● 포함")
+                focus_txt = "—" if is_unused else ("★ ON" if is_focused else "—")
 
                 vals = [
                     mix_txt,
@@ -2583,8 +2627,13 @@ def _build_qt_app():
                         item.setForeground(QBrush(QColor("#526075")))
                     elif cname == "mix":
                         item.setForeground(QBrush(QColor("#38BDF8")))
+                        item.setBackground(QBrush(QColor("#112233")))
                     elif cname == "focus":
-                        item.setForeground(QBrush(QColor("#F59E0B" if is_focused else "#526075")))
+                        if is_focused:
+                            item.setForeground(QBrush(QColor("#FCD34D")))
+                            item.setBackground(QBrush(QColor("#2F230D")))
+                        else:
+                            item.setForeground(QBrush(QColor("#526075")))
                     elif is_focused and cname == "name":
                         item.setForeground(QBrush(QColor("#FCD34D")))
                     elif is_unsure and cname in ("name", "role", "voice", "conf"):
@@ -2830,11 +2879,15 @@ def _build_qt_app():
             src = self.ed_ref.text().strip()
             if not src:
                 self.ref_profile = None
+                self.sld_ref.setEnabled(False)
+                self.chk_ref_loud.setEnabled(False)
                 self.lbl_ref.setText("레퍼런스 없음")
                 return
             if self._busy():
                 return
             self.ref_profile = None
+            self.sld_ref.setEnabled(False)
+            self.chk_ref_loud.setEnabled(False)
             self.lbl_ref.setText("레퍼런스 분석 중… (유튜브는 내려받아 분석 후 즉시 삭제합니다)")
             from . import reference
 
@@ -3091,11 +3144,15 @@ def _build_qt_app():
 
             if kind == "ref_ready":
                 self.ref_profile = data
+                self.sld_ref.setEnabled(True)
+                self.chk_ref_loud.setEnabled(True)
                 self.lbl_ref.setText("레퍼런스: " + data.summary())
                 self.status_lbl.setText("레퍼런스 분석 완료 — 믹스에 반영됩니다.")
                 return
             if kind == "ref_failed":
                 self.ref_profile = None
+                self.sld_ref.setEnabled(False)
+                self.chk_ref_loud.setEnabled(False)
                 self.lbl_ref.setText("레퍼런스 실패")
                 QMessageBox.warning(self, "레퍼런스", data)
                 return
