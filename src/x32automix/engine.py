@@ -120,6 +120,7 @@ class MixSettings:
     reference: "reference.ReferenceProfile | None" = None  # match tone / width / loudness to this song
     ref_strength: float = 0.6  # 0..1, how far to go toward the reference
     ref_loudness: bool = True  # also take the reference's loudness (limited to -16..-9 LUFS)
+    include_keys: list[str] | None = None  # None = all active tracks; otherwise mix only these track keys
 
 
 class Project:
@@ -456,14 +457,32 @@ def adaptive_vocal_plan(stats: TrackStats, role: str, voice: str | None, f0: flo
     return hpf_hz, bands
 
 
-def plan(project: Project, auto_fix: bool = True, room: bool = True, edrum: bool = False) -> dict[str, StripPlan]:
+def _subset_profile(roles: set[str], n_harmonic: int) -> str:
+    """Classify the selected track combination so EQ, balance, and ducking adapt harmoniously."""
+    has_vocals = bool(roles & probe.VOCAL_ROLES)
+    has_inst = bool(roles - probe.VOCAL_ROLES)
+    has_rhythm = bool(roles & (probe.DRUM_ROLES | {"bass"}))
+    if has_vocals and not has_inst:
+        return "vocal_only"
+    if has_inst and not has_vocals:
+        return "instrumental"
+    if has_vocals and not has_rhythm and n_harmonic <= 2:
+        return "intimate_duet"
+    return "full"
+
+
+def plan(project: Project, auto_fix: bool = True, room: bool = True, edrum: bool = False,
+         include_keys: set[str] | list[str] | None = None) -> dict[str, StripPlan]:
     if not project.analyzed:
         raise RuntimeError("analyze() first")
+    inc = set(include_keys) if include_keys is not None else None
     plans: dict[str, StripPlan] = {}
     groups: dict[str, list[Track]] = {}
     for t in project.tracks:
-        if t.role != "unused" and (room or t.role != "room"):
+        if t.role != "unused" and (room or t.role != "room") and (inc is None or t.key in inc):
             groups.setdefault(t.role, []).append(t)
+    n_harm = sum(len(ts) for r, ts in groups.items() if r in DUCK_ROLES)
+    mode = _subset_profile(set(groups.keys()), n_harm)
     for role, tracks in groups.items():
         pr = ROLES[role]
         pans = _auto_pans(tracks, pr)
@@ -474,6 +493,13 @@ def plan(project: Project, auto_fix: bool = True, room: bool = True, edrum: bool
                 hpf_hz, eq_bands = adaptive_vocal_plan(st, role, t.voice, t.voice_f0, idx, len(tracks))
             else:
                 hpf_hz, eq_bands = pr.hpf_hz, list(pr.eq)
+                # Subset-aware EQ: no missing-vocal hole in MR/instrumental mixes; gentler pocket in intimate duets
+                if role in DUCK_ROLES:
+                    if mode == "instrumental":
+                        eq_bands = [b for b in eq_bands if not (b.kind == "peak" and b.freq == 2800 and b.gain_db < 0)]
+                    elif mode == "intimate_duet":
+                        eq_bands = [replace(b, gain_db=-1.2) if (b.kind == "peak" and b.freq == 2800 and b.gain_db < 0) else b
+                                    for b in eq_bands]
             corr = hpf_level_correction_db(st, hpf_hz)
             loud, noise = st.loud_db + corr, st.noise_db + corr
             gate_thr = None
@@ -640,13 +666,13 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     fs = project.fs
     if getattr(project, "streams", None) and any(t.role in probe.VOCAL_ROLES and t.voice is None for t in project.tracks):
         probe.auto_voices(project)
-    plans = plan(project, settings.auto_fix, settings.room, settings.edrum)
+    plans = plan(project, settings.auto_fix, settings.room, settings.edrum, settings.include_keys)
     if settings.auto_fix:
         probe.refine(project, plans, settings.edrum)
     where = {t.key: (t.stream, t.channel) for t in project.tracks}
     active = [t for t in project.tracks if t.key in plans]
     if not active:
-        raise RuntimeError("믹스할 트랙이 없습니다. 최소 한 트랙의 역할을 지정하세요.")
+        raise RuntimeError("믹스할 트랙이 없습니다. 최소 한 트랙을 선택하고 역할을 지정하세요.")
     start, end = _range(project, settings)
     total = end - start
     if total <= 0:
@@ -703,13 +729,29 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     for role, ts in groups.items():
         for k, pan in _auto_pans(ts, ROLES[role]).items():
             plans[k].pan = pan
+    n_harm = sum(len(ts) for r, ts in groups.items() if r in DUCK_ROLES)
+    subset_mode = _subset_profile(set(groups.keys()), n_harm)
+
+    def _eff_target(role: str) -> float:
+        base = ROLES[role].target_lu
+        if subset_mode == "instrumental" and role in DUCK_ROLES:
+            return base + 2.5
+        if subset_mode == "vocal_only" and role == "backing_vocal":
+            return base + 1.0
+        if subset_mode == "intimate_duet" and role in DUCK_ROLES:
+            return base + 2.0
+        return base
+
+    live_targets = [_eff_target(t.role) for t in active if np.isfinite(plans[t.key].processed_lufs)]
+    top_target = max(live_targets) if live_targets else 0.0
     for t in active:
         p = plans[t.key]
         pr = ROLES[t.role]
         n_role = len(groups.get(t.role, []))
         share = 10 * math.log10(n_role) * pr.share_factor if n_role > 1 else 0.0
         if np.isfinite(p.processed_lufs):
-            p.fader_db = ANCHOR_LUFS + pr.target_lu - share - p.processed_lufs + t.gain_db
+            rel_target = _eff_target(t.role) - top_target
+            p.fader_db = ANCHOR_LUFS + rel_target - share - p.processed_lufs + t.gain_db
         else:
             p.fader_db = -math.inf
         p.fader_db = float(min(p.fader_db, 24.0))  # sanity cap
@@ -744,7 +786,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
         if vocals_to_ride and any(t.role in DUCK_ROLES for t in live):
             nv = min(len(power[t.key]) for t in vocals_to_ride)
             vox_sum = np.sum([power[t.key][:nv] for t in vocals_to_ride], axis=0)
-            dc, dinfo = leveling.instrument_duck_curve(vox_sum, depth_db=2.5)
+            duck_depth = 1.5 if subset_mode == "intimate_duet" else 2.5
+            dc, dinfo = leveling.instrument_duck_curve(vox_sum, depth_db=duck_depth)
             if dinfo["min_db"] < -0.3:
                 duck_curve = dc
             level_info["instrument_duck"] = dinfo
@@ -1017,6 +1060,7 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
 
     report = build_report(project, plans, settings, out_path, final_lufs, float(dsp.lin_to_db(peak)),
                           gain_db, glue_thr, stem_dir, float(dsp.lin_to_db(tp_peak)), warnings)
+    report["subset_mode"] = subset_mode
     if level_info:
         report["auto_level"] = level_info
     if match is not None and settings.reference is not None:

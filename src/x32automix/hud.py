@@ -40,8 +40,8 @@ _WIN = np.hanning(_FFT_N)
 # telemetry token colours (first matching prefix wins)
 _TOKEN_COLORS = (
     ("HPF", CYAN), ("LPF", CYAN), ("EQ", BLUE), ("RES-CUT", VIOLET), ("ALIGN", MAGENTA), ("DE-BLEED", MAGENTA),
-    ("EXP", AMBER), ("GATE", AMBER), ("COMP", AMBER), ("VERB", VIOLET), ("VOX", GREEN), ("FADER", GREEN),
-    ("RIDE", GREEN),
+    ("EXP", AMBER), ("GATE", AMBER), ("COMP", AMBER), ("DE-ESS", RED), ("VERB", VIOLET), ("VOX", GREEN),
+    ("FADER", GREEN), ("RIDE", GREEN),
 )
 
 
@@ -87,6 +87,10 @@ def plan_line(num: int, track, p) -> str:
         parts.append(f"GATE {p.gate_thr_db:.0f}")
     if p.comp_thr_db is not None:
         parts.append(f"COMP {p.comp_ratio:.1f}:1@{p.comp_thr_db:.0f}")
+    if getattr(p, "comp2_thr_db", None) is not None:
+        parts.append(f"COMP2 {p.comp2_ratio:.1f}:1@{p.comp2_thr_db:.0f}")
+    if getattr(p, "deess_db", None):
+        parts.append(f"DE-ESS -{p.deess_db:.0f}dB")
     if p.reverb_send_db is not None:
         parts.append(f"VERB {p.reverb_send_db:.0f}")
     return "  ".join(parts)
@@ -372,113 +376,44 @@ class MixHud(QWidget):
         p.end()
 
     def _backdrop(self, p: QPainter, w: int, h: int, t: float):
-        bg = QLinearGradient(0, 0, 0, h)
-        bg.setColorAt(0.0, QColor(3, 8, 22, 250))
-        bg.setColorAt(0.6, QColor(4, 18, 42, 250))
-        bg.setColorAt(1.0, QColor(8, 10, 34, 250))
-        p.fillRect(self.rect(), bg)
-        for cx, cy, rad, col in ((0.25, 0.42, 0.55, QColor(0, 160, 255, 46)),
-                                 (0.82 + 0.03 * math.sin(t * 0.3), 0.3, 0.4, QColor(120, 60, 255, 40))):
-            rg = QRadialGradient(QPointF(w * cx, h * cy), max(w, h) * rad)
-            rg.setColorAt(0, col)
-            rg.setColorAt(1, QColor(0, 0, 0, 0))
-            p.fillRect(self.rect(), rg)
-        hor, vx = h * 0.58, w * 0.5
-        p.save()
-        p.setClipRect(QRectF(0, hor, w, h - hor))
-        for i in range(-14, 15):
-            p.setPen(QPen(QColor(0, 200, 255, 26), 1))
-            p.drawLine(QPointF(vx + i * 14, hor), QPointF(vx + i * w * 0.16, h))
-        off = (t * 0.35) % 1.0
-        for k in range(14):
-            z = (k + off) / 14.0
-            p.setPen(QPen(QColor(0, 200, 255, int(8 + 36 * z)), 1))
-            y = hor + (h - hor) * z * z
-            p.drawLine(QPointF(0, y), QPointF(w, y))
-        p.restore()
-        for x, y0, d, sp in self._parts:  # ambient light motes
-            y = (y0 - t * (0.01 + 0.03 * sp)) % 1.0
-            p.setPen(QPen(QColor(120, 220, 255, int(30 + 80 * d)), 1 + 1.4 * d))
-            p.drawPoint(QPointF(x * w + 8 * math.sin(t * 0.5 + y0 * 9), y * h))
-        bx = ((t * 0.18) % 1.3 - 0.15) * w
-        sg = QLinearGradient(bx - 120, 0, bx + 120, 0)
-        sg.setColorAt(0, QColor(0, 229, 255, 0))
-        sg.setColorAt(0.5, QColor(0, 229, 255, 22))
-        sg.setColorAt(1, QColor(0, 229, 255, 0))
-        p.fillRect(QRectF(bx - 120, 0, 240, h), sg)
-        p.setPen(QPen(QColor(0, 0, 0, 36), 1))
-        for y in range(0, h, 4):
-            p.drawLine(0, y, w, y)
+        p.fillRect(self.rect(), QColor("#0D0F12"))
 
     def _hud_chrome(self, p: QPainter, w: int, h: int, t: float):
-        p.setPen(QPen(CYAN, 2))
-        L = 26
-        for (x, y, dx, dy) in ((10, 10, 1, 1), (w - 10, 10, -1, 1), (10, h - 10, 1, -1), (w - 10, h - 10, -1, -1)):
-            p.drawLine(QPointF(x, y), QPointF(x + dx * L, y))
-            p.drawLine(QPointF(x, y), QPointF(x, y + dy * L))
+        p.setPen(QPen(QColor("#252C38"), 1))
+        p.drawLine(0, 72, w, 72)
         p.setFont(QFont("Bahnschrift", 13, QFont.Weight.Bold))
-        p.setPen(TEXT)
-        p.drawText(30, 36, "X32 AUTOMIX  //  " + ("ANALYSIS CORE" if self.mode == "analyze" else "MIX CORE"))
+        p.setPen(QColor("#E6EDF7"))
+        p.drawText(24, 34, "X32 AUTOMIX  //  " + ("ANALYSIS MONITOR" if self.mode == "analyze" else "LIVE MIX MONITOR"))
         el = int(time.monotonic() - self.t0)
         peak = max(self.shown_lv.values()) if self.shown_lv else -90.0
         chips = [("T+", f"{el // 60:02d}:{el % 60:02d}", CYAN), ("CH", f"{len(self.names):02d}", BLUE),
                  ("STAGE", f"{min(self.stage + 1, 6)}/6", AMBER),
                  ("PEAK", "—" if peak < -80 else f"{peak:+.1f} dB", RED if peak > -3 else GREEN)]
         p.setFont(QFont("Consolas", 9))
-        x = 30
+        x = 24
         for k, v, col in chips:
-            wd = p.fontMetrics().horizontalAdvance(f"{k} {v}") + 22
-            p.setBrush(QColor(0, 30, 50, 140))
-            p.setPen(QPen(col, 1))
-            p.drawRect(QRectF(x, 46, wd, 20))
-            p.setPen(MUTED)
-            p.drawText(QPointF(x + 8, 60), k)
+            wd = p.fontMetrics().horizontalAdvance(f"{k} {v}") + 20
+            p.setBrush(QColor("#151921"))
+            p.setPen(QPen(QColor("#252C38"), 1))
+            p.drawRect(QRectF(x, 44, wd, 20))
+            p.setPen(QColor("#8B98AD"))
+            p.drawText(QPointF(x + 8, 58), k)
             p.setPen(col)
-            p.drawText(QPointF(x + 8 + p.fontMetrics().horizontalAdvance(k + " "), 60), v)
+            p.drawText(QPointF(x + 8 + p.fontMetrics().horizontalAdvance(k + " "), 58), v)
             x += wd + 8
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(MUTED)
-        p.drawText(QPointF(x + 6, 60), self.msg[:80])
+        p.setPen(QColor("#8B98AD"))
+        p.drawText(QPointF(x + 6, 58), self.msg[:80])
 
     def _panel(self, p: QPainter, r: QRectF, angle: float, axis, draw):
+        # Flat 2D hardware panel (no 3D perspective tilt)
         p.save()
-        c = r.center()
-        tr = QTransform()
-        tr.translate(c.x(), c.y())
-        tr.rotate(angle, axis, 1000)
-        tr.translate(-c.x(), -c.y())
-        p.setWorldTransform(tr, True)
         draw(r)
         p.restore()
 
     def _glow_arc(self, p, r: QRectF, start: float, span: float, color: QColor, width: float):
-        c = QColor(color)
-        c.setAlpha(45)
-        p.setPen(QPen(c, width * 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
-        p.drawArc(r, int(start * 16), int(span * 16))
         p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
         p.drawArc(r, int(start * 16), int(span * 16))
-
-    def _ring3d(self, p: QPainter, c: QPointF, rad: float, axis, angle: float, tilt_z: float, color: QColor):
-        p.save()
-        tr = QTransform()
-        tr.translate(c.x(), c.y())
-        tr.rotate(tilt_z)
-        tr.rotate(angle, axis, 700)
-        p.setWorldTransform(tr, True)
-        r = QRectF(-rad, -rad, 2 * rad, 2 * rad)
-        col = QColor(color)
-        col.setAlpha(60)
-        p.setPen(QPen(col, 7))
-        p.drawEllipse(r)
-        p.setPen(QPen(color, 1.6))
-        p.drawEllipse(r)
-        for a in range(0, 360, 90):
-            q = math.radians(a)
-            p.setBrush(color)
-            p.drawEllipse(QPointF(math.cos(q) * rad, math.sin(q) * rad), 3.5, 3.5)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.restore()
 
     def _reactor(self, p: QPainter, area: QRectF, t: float):
         c = area.center()
@@ -487,43 +422,24 @@ class MixHud(QWidget):
             return
         sq = lambda r: QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r)  # noqa: E731
         final = len(self.stages) - 2
-        col = AMBER if self.stage == final else (GREEN if self.done else CYAN)
-        p.setPen(QPen(QColor(0, 229, 255, 70), 1))
-        p.drawLine(QPointF(c.x() - rad - 26, c.y()), QPointF(c.x() + rad + 26, c.y()))
-        p.drawLine(QPointF(c.x(), c.y() - rad - 26), QPointF(c.x(), c.y() + rad + 26))
-        grad = QRadialGradient(c, rad * 0.6)
-        pulse = 0.5 + 0.5 * math.sin(t * 3.0)
-        grad.setColorAt(0, QColor(col.red(), col.green(), col.blue(), int(90 + 60 * pulse)))
-        grad.setColorAt(1, QColor(0, 0, 0, 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(grad)
-        p.drawEllipse(sq(rad * 0.6))
+        col = AMBER if self.stage == final else (GREEN if self.done else QColor("#0EA5E9"))
+        p.setBrush(QColor("#151921"))
+        p.setPen(QPen(QColor("#252C38"), 1))
+        p.drawEllipse(sq(rad + 8))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        # level ring: the loudest channel's real level, 0 dBFS at the full circle (-60 dB at the bottom)
+        # Outer level ring: loudest channel real level
         lead = max(self.shown_lv.values()) if self.shown_lv else -90.0
         frac = max(0.0, min(1.0, (lead + 60) / 60))
-        p.setPen(QPen(QColor(255, 255, 255, 30), 3))
+        p.setPen(QPen(QColor("#1E2430"), 4))
         p.drawEllipse(sq(rad + 14))
-        self._glow_arc(p, sq(rad + 14), 90, -360 * frac, RED if lead > -3 else AMBER if lead > -12 else GREEN, 3)
-        p.save()
-        p.translate(c)
-        p.rotate(t * 12)
-        for i in range(72):
-            a = math.radians(i * 5)
-            r1 = rad if i % 6 else rad - 10
-            p.setPen(QPen(QColor(150, 235, 255, 170 if i % 6 == 0 else 55), 1.4))
-            p.drawLine(QPointF(math.cos(a) * r1, math.sin(a) * r1),
-                       QPointF(math.cos(a) * (rad - 4), math.sin(a) * (rad - 4)))
-        p.restore()
-        self._ring3d(p, c, rad * 0.9, Qt.Axis.XAxis, t * 55, 0, BLUE)
-        self._ring3d(p, c, rad * 0.9, Qt.Axis.YAxis, t * 70 + 40, 0, VIOLET)
-        self._ring3d(p, c, rad * 0.78, Qt.Axis.XAxis, -t * 85, 45, CYAN)
-        p.setPen(QPen(QColor(0, 229, 255, 36), 9))
-        p.drawEllipse(sq(rad * 0.62))
-        self._glow_arc(p, sq(rad * 0.62), 90, -360 * self.shown, col, 6)
-        p.setPen(QColor(255, 255, 255))
+        self._glow_arc(p, sq(rad + 14), 90, -360 * frac, RED if lead > -3 else AMBER if lead > -12 else GREEN, 4)
+        # Inner progress ring
+        p.setPen(QPen(QColor("#1E2430"), 8))
+        p.drawEllipse(sq(rad * 0.72))
+        self._glow_arc(p, sq(rad * 0.72), 90, -360 * self.shown, col, 8)
+        p.setPen(QColor("#E6EDF7"))
         p.setFont(self.big)
-        p.drawText(sq(rad * 0.5), Qt.AlignmentFlag.AlignCenter, f"{int(self.shown * 100)}%")
+        p.drawText(sq(rad * 0.56), Qt.AlignmentFlag.AlignCenter, f"{int(self.shown * 100)}%")
         p.setFont(self.mono)
         p.setPen(col)
         p.drawText(QRectF(c.x() - rad, c.y() + rad * 0.34, 2 * rad, 20), Qt.AlignmentFlag.AlignCenter,
@@ -532,44 +448,30 @@ class MixHud(QWidget):
     def _stages(self, p: QPainter, r: QRectF):
         names = self.stages
         cw = r.width() / len(names)
-        p.setFont(QFont("Consolas", 7))
+        p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         for i, name in enumerate(names):
             box = QRectF(r.x() + i * cw + 2, r.y(), cw - 4, r.height())
             if i < self.stage or self.done:
-                fill, pen, txt = QColor(0, 229, 255, 36), CYAN_DIM, TEXT
+                fill, pen, txt = QColor("#152635"), QColor("#0EA5E9"), QColor("#E6EDF7")
             elif i == self.stage:
-                a = int(80 + 90 * (0.5 + 0.5 * math.sin(time.monotonic() * 6)))
-                fill, pen, txt = QColor(0, 229, 255, a), CYAN, QColor(255, 255, 255)
+                fill, pen, txt = QColor("#0EA5E9"), QColor("#38BDF8"), QColor("#FFFFFF")
             else:
-                fill, pen, txt = QColor(255, 255, 255, 8), QColor(80, 130, 170, 120), QColor(110, 150, 185)
+                fill, pen, txt = QColor("#151921"), QColor("#252C38"), QColor("#8B98AD")
             p.setPen(QPen(pen, 1))
             p.setBrush(fill)
-            c = 7
-            poly = [QPointF(box.left() + c, box.top()), QPointF(box.right(), box.top()),
-                    QPointF(box.right(), box.bottom() - c), QPointF(box.right() - c, box.bottom()),
-                    QPointF(box.left(), box.bottom()), QPointF(box.left(), box.top() + c)]
-            p.drawPolygon(QPolygonF(poly))
+            p.drawRoundedRect(box, 4, 4)
             p.setPen(txt)
             p.drawText(box, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, name)
         p.setBrush(Qt.BrushStyle.NoBrush)
 
     def _frame(self, p: QPainter, r: QRectF, title: str):
-        g = QLinearGradient(0, r.top(), 0, r.bottom())
-        g.setColorAt(0, QColor(0, 200, 255, 40))
-        g.setColorAt(1, QColor(0, 70, 140, 24))
-        p.setBrush(g)
-        p.setPen(QPen(QColor(0, 229, 255, 90), 1))
-        p.drawRect(r)
+        p.setBrush(QColor("#151921"))
+        p.setPen(QPen(QColor("#252C38"), 1))
+        p.drawRoundedRect(r, 4, 4)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(CYAN, 2))
-        L = 14
-        for (x, y, dx, dy) in ((r.left(), r.top(), 1, 1), (r.right(), r.top(), -1, 1),
-                               (r.left(), r.bottom(), 1, -1), (r.right(), r.bottom(), -1, -1)):
-            p.drawLine(QPointF(x, y), QPointF(x + dx * L, y))
-            p.drawLine(QPointF(x, y), QPointF(x, y + dy * L))
         p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-        p.setPen(CYAN)
-        p.drawText(QPointF(r.left() + 6, r.top() - 6), "◢ " + title)
+        p.setPen(QColor("#38BDF8"))
+        p.drawText(QPointF(r.left() + 6, r.top() - 6), title)
 
     # ---- small plotting helpers
     def _curve(self, p, r: QRectF, fx, ys, ymin, ymax, color, width=1.8, fill=False, zero=None):

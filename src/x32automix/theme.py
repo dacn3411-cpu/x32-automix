@@ -1,55 +1,67 @@
-"""Glassmorphism theme: purple/blue gradient backdrop, frosted translucent panels,
-soft glow, rounded corners, neon green / orange meter accents.
+"""X32 Hardware Console Dark Theme: flat obsidian surfaces, zero gradients,
+crisp 1px hardware borders, OLED scribble-strip accents, and console LED meters.
 
-Qt style sheets cannot blur what is behind a widget, so the "frosted glass" is
-emulated with translucent white fills, a lighter top edge and soft borders over
-the gradient backdrop. Pure string work, no Qt import (testable headless).
+Pure string work, no Qt import (testable headless).
 """
 from __future__ import annotations
 
 import re
 
-# palette (also used by custom-painted widgets)
-BG_TOP = "#1A1240"
-BG_MID = "#3B1C6E"
-BG_BLUE = "#1E3A8A"
-BG_END = "#561D5E"
-VIOLET = "#8B5CF6"
-VIOLET_LIGHT = "#C4B5FD"
-BLUE = "#60A5FA"
+# Option 3 X32 Hardware Console Dark palette (flat solid colors, zero gradients)
+BG_DEEP = "#0D0F12"
+BG_PANEL = "#151921"
+BG_RAISED = "#1E2430"
+BG_HOVER = "#262E3D"
+BORDER = "#252C38"
+BORDER_HI = "#384254"
+
+# Legacy exported names kept for compatibility with custom-painted widgets
+BG_TOP = BG_DEEP
+BG_MID = BG_PANEL
+BG_BLUE = BG_RAISED
+BG_END = BG_DEEP
+VIOLET = "#0EA5E9"       # primary console cyan-blue accent
+VIOLET_LIGHT = "#38BDF8"
+BLUE = "#38BDF8"
 PINK = "#F472B6"
-NEON_GREEN = "#3DFF8F"
-NEON_ORANGE = "#FF9F1C"
-NEON_RED = "#FF4D6D"
-TEXT = "#EDE9FE"
-TEXT_DIM = "#B7AEDB"
-POPUP = "#2A2258"  # menus/popups must be opaque: nothing behind them to show through
+NEON_GREEN = "#22C55E"
+NEON_ORANGE = "#F59E0B"
+NEON_RED = "#EF4444"
+TEXT = "#E6EDF7"
+TEXT_DIM = "#8B98AD"
+POPUP = "#151921"
 
-GRADIENT = (f"qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {BG_TOP}, stop:0.4 {BG_MID}, "
-            f"stop:0.75 {BG_BLUE}, stop:1 {BG_END})")
+GRADIENT = BG_DEEP  # flat solid obsidian backdrop (zero gradient)
 
-_ACCENTS = {"2680EB": VIOLET_LIGHT, "1473E6": VIOLET, "0D66D0": "#6D28D9", "264366": "rgba(139, 92, 246, 0.45)",
-            "1E252D": "rgba(139, 92, 246, 0.18)",
-            "2E9E5B": NEON_GREEN, "D4A72C": NEON_ORANGE, "D64545": NEON_RED}
+_ACCENTS = {
+    "2680EB": VIOLET_LIGHT,
+    "1473E6": VIOLET,
+    "0D66D0": "#0284C7",
+    "264366": "#1E3A5F",
+    "1E252D": BG_RAISED,
+    "2E9E5B": NEON_GREEN,
+    "D4A72C": NEON_ORANGE,
+    "D64545": NEON_RED,
+}
 
 
-def _gray_to_glass(v: int) -> str:
-    """Map a neutral grey of the base (dark) sheet to a glass equivalent."""
-    if v <= 0x1C:  # window / deepest surfaces -> dark tinted glass
-        return "rgba(14, 10, 38, 0.45)"
-    if v <= 0x26:  # cards / bars -> frosted white glass
-        return "rgba(255, 255, 255, 0.07)"
-    if v <= 0x2E:  # raised controls
-        return "rgba(255, 255, 255, 0.11)"
-    if v <= 0x60:  # borders / separators
-        return "rgba(255, 255, 255, 0.20)"
-    if v < 0xA0:  # muted text
+def _gray_to_console(v: int) -> str:
+    """Map neutral greys of the base dark sheet to flat X32 console surfaces."""
+    if v <= 0x1C:
+        return BG_DEEP
+    if v <= 0x26:
+        return BG_PANEL
+    if v <= 0x2E:
+        return BG_RAISED
+    if v <= 0x60:
+        return BORDER
+    if v < 0xA0:
         return TEXT_DIM
-    return TEXT  # body text
+    return TEXT
 
 
 def glass_qss(base: str) -> str:
-    """Turn the neutral dark stylesheet into the glass theme and append glass-specific rules."""
+    """Apply the flat X32 hardware console dark stylesheet (no gradients)."""
 
     def sub(m: re.Match) -> str:
         h = m.group(1).upper()
@@ -57,34 +69,34 @@ def glass_qss(base: str) -> str:
             return _ACCENTS[h]
         r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
         if max(r, g, b) - min(r, g, b) > 8 or r >= 0xF8:
-            return m.group(0)  # status colours and pure white stay
-        return _gray_to_glass(r)
+            return m.group(0)
+        return _gray_to_console(r)
 
     qss = re.sub(r"#([0-9A-Fa-f]{6})\b", sub, base)
-    qss = qss.replace("border-radius: 0px;", "border-radius: 8px;")
-    return qss + GLASS_EXTRA
+    qss = qss.replace("border-radius: 0px;", "border-radius: 4px;")
+    return qss + CONSOLE_EXTRA
 
 
-GLASS_EXTRA = f"""
-/* ================= glassmorphism ================= */
+CONSOLE_EXTRA = f"""
+/* ================= X32 Hardware Console Dark (Flat) ================= */
 * {{
     font-family: "Segoe UI Variable", "Segoe UI", "Malgun Gothic", sans-serif;
 }}
 QMainWindow, QDialog, QWidget#Central {{
-    background: {GRADIENT};
+    background-color: {BG_DEEP};
 }}
 QMessageBox, QFileDialog, QInputDialog {{
-    background: {POPUP};
+    background-color: {POPUP};
 }}
 QFrame#HeaderBar {{
-    background-color: rgba(255, 255, 255, 0.06);
+    background-color: {BG_PANEL};
     border: none;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+    border-bottom: 1px solid {BORDER};
 }}
 QFrame#FooterBar {{
-    background-color: rgba(10, 6, 30, 0.35);
+    background-color: {BG_PANEL};
     border: none;
-    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    border-top: 1px solid {BORDER};
 }}
 QLabel#AppTitle {{
     font-size: 15px;
@@ -92,104 +104,108 @@ QLabel#AppTitle {{
     color: #FFFFFF;
 }}
 QLabel#SessionPill {{
-    border-radius: 11px;
-    background-color: rgba(255, 255, 255, 0.10);
-    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 4px;
+    background-color: {BG_RAISED};
+    border: 1px solid {BORDER_HI};
     color: {TEXT};
 }}
 QFrame#Card, QFrame#SubBar {{
-    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-        stop:0 rgba(255, 255, 255, 0.13), stop:1 rgba(255, 255, 255, 0.05));
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    border-top: 1px solid rgba(255, 255, 255, 0.34);
-    border-radius: 16px;
+    background-color: {BG_PANEL};
+    border: 1px solid {BORDER};
+    border-radius: 6px;
 }}
 QFrame#DropZone {{
-    background-color: rgba(255, 255, 255, 0.05);
-    border: 1px dashed rgba(196, 181, 253, 0.55);
-    border-radius: 16px;
+    background-color: {BG_PANEL};
+    border: 1px dashed {BORDER_HI};
+    border-radius: 6px;
 }}
 QFrame#DropZone[dragging="true"] {{
-    background-color: rgba(139, 92, 246, 0.20);
+    background-color: #162433;
     border: 1px dashed {VIOLET_LIGHT};
 }}
 QLabel#CardTitle {{
     color: {VIOLET_LIGHT};
     font-size: 11px;
     font-weight: 700;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    border-bottom: 1px solid {BORDER};
 }}
 QPushButton {{
-    background-color: rgba(255, 255, 255, 0.10);
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    border-radius: 10px;
+    background-color: {BG_RAISED};
+    border: 1px solid {BORDER_HI};
+    border-radius: 4px;
     color: {TEXT};
     padding: 5px 12px;
 }}
 QPushButton:hover {{
-    background-color: rgba(255, 255, 255, 0.18);
-    border-color: rgba(255, 255, 255, 0.40);
+    background-color: {BG_HOVER};
+    border-color: #4B5870;
 }}
 QPushButton:pressed {{
-    background-color: rgba(255, 255, 255, 0.06);
+    background-color: {BG_PANEL};
 }}
 QPushButton:disabled {{
-    background-color: rgba(255, 255, 255, 0.04);
-    color: rgba(237, 233, 254, 0.35);
-    border-color: rgba(255, 255, 255, 0.08);
+    background-color: #12161D;
+    color: #4D586B;
+    border-color: #1E242E;
 }}
 QPushButton#PrimaryBtn {{
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {VIOLET}, stop:1 {BLUE});
-    border: 1px solid rgba(255, 255, 255, 0.45);
+    background-color: {VIOLET};
+    border: 1px solid {VIOLET_LIGHT};
     color: #FFFFFF;
     font-weight: 700;
-    border-radius: 12px;
+    border-radius: 4px;
     padding: 7px 16px;
 }}
 QPushButton#PrimaryBtn:hover {{
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #A78BFA, stop:1 #93C5FD);
+    background-color: {VIOLET_LIGHT};
+    color: #081018;
 }}
 QPushButton#PrimaryBtn:disabled {{
-    background-color: rgba(255, 255, 255, 0.06);
-    color: rgba(237, 233, 254, 0.35);
-    border-color: rgba(255, 255, 255, 0.10);
+    background-color: #1A2330;
+    color: #4D586B;
+    border-color: {BORDER};
 }}
 QPushButton#RecordBtn {{
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #FF4D6D, stop:1 {NEON_ORANGE});
-    border: 1px solid rgba(255, 255, 255, 0.45);
-    border-radius: 12px;
+    background-color: {NEON_RED};
+    border: 1px solid #F87171;
+    border-radius: 4px;
     color: #FFFFFF;
+    font-weight: 700;
+}}
+QPushButton#RecordBtn:hover {{
+    background-color: #F87171;
 }}
 QPushButton#WarnBtn {{
-    background-color: rgba(255, 159, 28, 0.18);
-    border: 1px solid rgba(255, 159, 28, 0.60);
-    color: #FFD39A;
+    background-color: #2A2010;
+    border: 1px solid {NEON_ORANGE};
+    color: #FCD34D;
 }}
 QPushButton#DangerBtn {{
-    background-color: rgba(255, 77, 109, 0.16);
-    border: 1px solid rgba(255, 77, 109, 0.55);
-    color: #FFB3C1;
+    background-color: #2A1419;
+    border: 1px solid {NEON_RED};
+    color: #FCA5A5;
 }}
 QPushButton#ModeBtn {{
-    background: transparent;
-    border: none;
-    border-radius: 10px;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
     color: {TEXT_DIM};
     padding: 6px 14px;
 }}
 QPushButton#ModeBtn:hover {{
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: {BG_RAISED};
     color: #FFFFFF;
 }}
 QPushButton#ModeBtn:checked {{
-    background-color: rgba(255, 255, 255, 0.16);
-    border: 1px solid rgba(255, 255, 255, 0.30);
-    color: #FFFFFF;
+    background-color: {BG_RAISED};
+    border: 1px solid {VIOLET};
+    color: {VIOLET_LIGHT};
+    font-weight: 700;
 }}
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
-    background-color: rgba(10, 6, 30, 0.35);
-    border: 1px solid rgba(255, 255, 255, 0.20);
-    border-radius: 8px;
+    background-color: {BG_DEEP};
+    border: 1px solid {BORDER_HI};
+    border-radius: 4px;
     color: {TEXT};
     selection-background-color: {VIOLET};
 }}
@@ -198,7 +214,7 @@ QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
 }}
 QComboBox QAbstractItemView, QMenu {{
     background-color: {POPUP};
-    border: 1px solid rgba(255, 255, 255, 0.25);
+    border: 1px solid {BORDER_HI};
     selection-background-color: {VIOLET};
     color: {TEXT};
 }}
@@ -206,72 +222,76 @@ QMenu::item:selected {{
     background-color: {VIOLET};
 }}
 QCheckBox::indicator, QRadioButton::indicator {{
-    background-color: rgba(10, 6, 30, 0.35);
-    border: 1px solid rgba(255, 255, 255, 0.35);
+    background-color: {BG_DEEP};
+    border: 1px solid {BORDER_HI};
 }}
 QCheckBox::indicator {{
-    border-radius: 4px;
+    border-radius: 3px;
 }}
 QCheckBox::indicator:checked {{
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {VIOLET}, stop:1 {BLUE});
+    background-color: {VIOLET};
     border-color: {VIOLET_LIGHT};
 }}
 QTableWidget {{
-    background-color: rgba(10, 6, 30, 0.30);
-    alternate-background-color: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 12px;
-    gridline-color: rgba(255, 255, 255, 0.06);
-    selection-background-color: rgba(139, 92, 246, 0.45);
+    background-color: {BG_PANEL};
+    alternate-background-color: #191E28;
+    border: 1px solid {BORDER};
+    border-radius: 6px;
+    gridline-color: #1F2632;
+    selection-background-color: #1D3550;
 }}
 QTableWidget::item:selected {{
-    background-color: rgba(139, 92, 246, 0.45);
+    background-color: #1D3550;
     color: #FFFFFF;
 }}
 QHeaderView {{
-    background-color: transparent;
+    background-color: {BG_PANEL};
 }}
 QHeaderView::section {{
-    background-color: rgba(42, 30, 96, 0.92);
-    color: {VIOLET_LIGHT};
+    background-color: {BG_RAISED};
+    color: {TEXT_DIM};
+    font-weight: 700;
     border: none;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+    border-bottom: 1px solid {BORDER_HI};
+    border-right: 1px solid {BORDER};
 }}
 QTableCornerButton::section {{
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: {BG_RAISED};
     border: none;
 }}
 QProgressBar {{
-    background-color: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 4px;
+    background-color: {BG_DEEP};
+    border: 1px solid {BORDER};
+    border-radius: 3px;
     max-height: 8px;
 }}
 QProgressBar::chunk {{
-    border-radius: 4px;
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {NEON_GREEN}, stop:0.7 #C6FF3D, stop:1 {NEON_ORANGE});
+    border-radius: 3px;
+    background-color: {VIOLET};
 }}
 QScrollBar:vertical, QScrollBar:horizontal {{
-    background: transparent;
+    background: {BG_DEEP};
 }}
 QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
-    background: rgba(255, 255, 255, 0.22);
-    border-radius: 4px;
+    background: {BORDER_HI};
+    border-radius: 3px;
 }}
 QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{
-    background: rgba(255, 255, 255, 0.36);
+    background: #4E5B73;
 }}
 QToolTip {{
     background-color: {POPUP};
     color: {TEXT};
-    border: 1px solid rgba(255, 255, 255, 0.25);
-    border-radius: 6px;
+    border: 1px solid {BORDER_HI};
+    border-radius: 4px;
 }}
 QFrame#SdBanner {{
-    background-color: rgba(61, 255, 143, 0.12);
-    border-bottom: 1px solid rgba(61, 255, 143, 0.45);
+    background-color: #10241A;
+    border-bottom: 1px solid {NEON_GREEN};
 }}
 QLabel#SdBannerText {{
-    color: #B9FFD7;
+    color: #86EFAC;
 }}
 """
+
+GLASS_EXTRA = CONSOLE_EXTRA

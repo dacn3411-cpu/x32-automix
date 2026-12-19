@@ -246,3 +246,42 @@ def test_vocal_plan_stacks_two_stage_comp_and_deesser():
     assert pv.deess_db is not None and pv.deess_db > 0
     assert pb.comp2_thr_db is None and pb.deess_db is None  # instruments keep single comp
 
+
+def test_subset_mixing_adapts_eq_balance_and_ducking_to_selection(tmp_path):
+    t = np.arange(FS * 10) / FS
+    phrase = ((t >= 2.0) & (t <= 7.0)).astype(float)
+    vox = 0.25 * sum(np.sin(2 * np.pi * 380.0 * k * t) / k for k in range(1, 6)) * phrase
+    bgv = 0.20 * sum(np.sin(2 * np.pi * 260.0 * k * t) / k for k in range(1, 6)) * phrase
+    keys = 0.2 * (np.sin(2 * np.pi * 330 * t) + np.sin(2 * np.pi * 495 * t))
+    bass = 0.3 * np.sin(2 * np.pi * 65 * t)
+    for name, sig in (("vox", vox), ("bgv", bgv), ("keys", keys), ("bass", bass)):
+        sf.write(tmp_path / f"{name}.wav", sig, FS)
+    proj = Project(discover([tmp_path]))
+    analyze(proj, auto_roles=False)
+    by_name = {tr.name: tr for tr in proj.tracks}
+    by_name["vox"].role = "lead_vocal"
+    by_name["bgv"].role = "backing_vocal"
+    by_name["keys"].role = "keys"
+    by_name["bass"].role = "bass"
+
+    # 1) Instrumental-only (MR): keys + bass -> vocal pocket cut at 2800 Hz is removed
+    inst_keys = [by_name["keys"].key, by_name["bass"].key]
+    pl_inst = plan(proj, auto_fix=False, include_keys=inst_keys)
+    assert set(pl_inst) == set(inst_keys)
+    assert not any(b.freq == 2800 and b.gain_db < 0 for b in pl_inst[by_name["keys"].key].eq)
+    rep_inst = render(proj, MixSettings(reverb=False, include_keys=inst_keys), tmp_path / "mr.wav")
+    assert rep_inst["subset_mode"] == "instrumental"
+
+    # 2) Intimate duet (vocal + keys only): gentler -1.2 dB vocal pocket & gentler ducking
+    duet_keys = [by_name["vox"].key, by_name["keys"].key]
+    pl_duet = plan(proj, auto_fix=False, include_keys=duet_keys)
+    assert any(b.freq == 2800 and b.gain_db == -1.2 for b in pl_duet[by_name["keys"].key].eq)
+    rep_duet = render(proj, MixSettings(reverb=False, include_keys=duet_keys), tmp_path / "duet.wav")
+    assert rep_duet["subset_mode"] == "intimate_duet"
+
+    # 3) Vocal-only (a cappella): lead + backing vocals
+    vox_keys = [by_name["vox"].key, by_name["bgv"].key]
+    rep_vox = render(proj, MixSettings(reverb=False, include_keys=vox_keys), tmp_path / "vox.wav")
+    assert rep_vox["subset_mode"] == "vocal_only"
+
+
