@@ -35,7 +35,12 @@ FORMATS = {
     "WAV 16비트": "wav16",
     "FLAC": "flac",
 }
-COLS = ("mix", "no", "name", "role", "voice", "conf", "fix", "trim", "pan", "peak", "lufs")
+FOCUS_BOOSTS = {
+    "강조 +2 dB": 2.0,
+    "강조 +3 dB": 3.0,
+    "강조 +4.5 dB": 4.5,
+}
+COLS = ("mix", "focus", "no", "name", "role", "voice", "conf", "fix", "trim", "pan", "peak", "lufs")
 LOW_CONF = 0.6  # guessed roles below this are highlighted for the user to check
 DEFAULT_TPL = Path(os.environ.get("APPDATA") or Path.home()) / "X32AutoMix" / "default_roles.json"
 VOICE_TXT = {"male": "남", "female": "여", "mixed": "혼성"}
@@ -1402,8 +1407,9 @@ def _build_qt_app():
             row2.addWidget(hint)
             sb_l.addLayout(row2)
 
-            # Row 3: Per-track mix inclusion selector (full / vocals / instruments / custom)
+            # Row 3: Per-track mix inclusion & focus emphasis controls
             self._excluded_keys: set[str] = set()
+            self._focus_keys: set[str] = set()
             row3 = QHBoxLayout()
             row3.setSpacing(6)
             lbl_inc = QLabel("믹싱 포함:")
@@ -1416,7 +1422,13 @@ def _build_qt_app():
             btn_inc_vox.clicked.connect(lambda: self._select_mix_tracks("vocals"))
             btn_inc_inst = QPushButton("악기만 (MR)")
             btn_inc_inst.clicked.connect(lambda: self._select_mix_tracks("instruments"))
-            for b in (btn_inc_all, btn_inc_none, btn_inc_vox, btn_inc_inst):
+            self.cb_focus_boost = QComboBox()
+            self.cb_focus_boost.addItems(list(FOCUS_BOOSTS.keys()))
+            self.cb_focus_boost.setCurrentIndex(1)  # default +3 dB
+            self.cb_focus_boost.setToolTip("★ 강조로 지정한 트랙에 적용할 부스트 세기")
+            btn_clear_focus = QPushButton("★ 해제")
+            btn_clear_focus.clicked.connect(self._clear_focus_tracks)
+            for b in (btn_inc_all, btn_inc_none, btn_inc_vox, btn_inc_inst, btn_clear_focus):
                 self._register_action(b)
             self.lbl_mix_sel = QLabel("")
             self.lbl_mix_sel.setObjectName("SessionPill")
@@ -1426,6 +1438,9 @@ def _build_qt_app():
             row3.addWidget(btn_inc_none)
             row3.addWidget(btn_inc_vox)
             row3.addWidget(btn_inc_inst)
+            row3.addSpacing(8)
+            row3.addWidget(self.cb_focus_boost)
+            row3.addWidget(btn_clear_focus)
             row3.addStretch()
             row3.addWidget(self.lbl_mix_sel)
             sb_l.addLayout(row3)
@@ -1465,7 +1480,7 @@ def _build_qt_app():
 
             # Page 1: Track Table
             self.table = QTableWidget(0, len(COLS))
-            headers = ["믹싱", "#", "트랙 이름", "역할", "목소리", "신뢰도", "자동보정", "트림 dB", "팬", "입력 피크", "입력 LUFS"]
+            headers = ["믹싱", "강조", "#", "트랙 이름", "역할", "목소리", "신뢰도", "자동보정", "트림 dB", "팬", "입력 피크", "입력 LUFS"]
             self.table.setHorizontalHeaderLabels(headers)
             self.table.verticalHeader().setVisible(False)
             self.table.verticalHeader().setDefaultSectionSize(34)
@@ -1479,7 +1494,7 @@ def _build_qt_app():
             self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
 
             hh = self.table.horizontalHeader()
-            widths = [44, 38, 165, 150, 56, 62, 66, 68, 58, 90, 80]
+            widths = [44, 44, 36, 155, 145, 54, 60, 64, 66, 56, 88, 78]
             for i, w in enumerate(widths):
                 self.table.setColumnWidth(i, w)
                 mode = QHeaderView.ResizeMode.Stretch if COLS[i] == "name" else QHeaderView.ResizeMode.Interactive
@@ -2391,6 +2406,7 @@ def _build_qt_app():
         def _handle_loaded(self, streams):
             self.project = Project(streams)
             self._excluded_keys.clear()
+            self._focus_keys.clear()
             p = self.project
             has_osc_roles = self._apply_session_meta(p)
             self.session_pill.setText(
@@ -2448,6 +2464,12 @@ def _build_qt_app():
                     self._excluded_keys.add(t.key)
             self._refresh_table()
 
+        def _clear_focus_tracks(self):
+            if not self.project or self._busy():
+                return
+            self._focus_keys.clear()
+            self._refresh_table()
+
         def _update_mix_selection_badge(self):
             if not self.project:
                 self.lbl_mix_sel.setText("")
@@ -2470,18 +2492,30 @@ def _build_qt_app():
                 tag = "선택 조합 맞춤"
             else:
                 tag = "전체 믹스"
-            self.lbl_mix_sel.setText(f"선택 {len(chosen)}/{len(usable)} · {tag}")
+            focused = [t for t in chosen if t.key in self._focus_keys]
+            ftag = f" · ★ {len(focused)}개 강조" if focused else ""
+            self.lbl_mix_sel.setText(f"선택 {len(chosen)}/{len(usable)} · {tag}{ftag}")
 
         def _on_cell_clicked(self, row: int, col: int):
-            if not self.project or self._busy() or COLS[col] != "mix":
+            if not self.project or self._busy():
+                return
+            cname = COLS[col]
+            if cname not in ("mix", "focus"):
                 return
             t = self.project.tracks[row]
             if t.role == "unused":
                 return
-            if t.key in self._excluded_keys:
-                self._excluded_keys.remove(t.key)
-            else:
-                self._excluded_keys.add(t.key)
+            if cname == "mix":
+                if t.key in self._excluded_keys:
+                    self._excluded_keys.remove(t.key)
+                else:
+                    self._excluded_keys.add(t.key)
+            elif cname == "focus":
+                if t.key in self._focus_keys:
+                    self._focus_keys.remove(t.key)
+                else:
+                    self._focus_keys.add(t.key)
+                    self._excluded_keys.discard(t.key)  # starring a track also includes it
             self._refresh_table()
 
         def _refresh_table(self):
@@ -2508,11 +2542,14 @@ def _build_qt_app():
 
                 is_unused = t.role == "unused"
                 is_excluded = (not is_unused) and (t.key in self._excluded_keys)
+                is_focused = (not is_unused) and (not is_excluded) and (t.key in self._focus_keys)
                 is_unsure = _unsure(t)
                 mix_txt = "—" if is_unused else ("☐" if is_excluded else "☑")
+                focus_txt = "—" if is_unused else ("★" if is_focused else "☆")
 
                 vals = [
                     mix_txt,
+                    focus_txt,
                     str(i + 1),
                     t.name,
                     f"   {ROLES[t.role].label}",
@@ -2527,7 +2564,7 @@ def _build_qt_app():
                 for c, text in enumerate(vals):
                     cname = COLS[c]
                     item = QTableWidgetItem(text)
-                    if cname in ("mix", "no", "voice", "conf", "fix", "trim", "pan", "peak", "lufs"):
+                    if cname in ("mix", "focus", "no", "voice", "conf", "fix", "trim", "pan", "peak", "lufs"):
                         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     else:
                         item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
@@ -2546,6 +2583,10 @@ def _build_qt_app():
                         item.setForeground(QBrush(QColor("#526075")))
                     elif cname == "mix":
                         item.setForeground(QBrush(QColor("#38BDF8")))
+                    elif cname == "focus":
+                        item.setForeground(QBrush(QColor("#F59E0B" if is_focused else "#526075")))
+                    elif is_focused and cname == "name":
+                        item.setForeground(QBrush(QColor("#FCD34D")))
                     elif is_unsure and cname in ("name", "role", "voice", "conf"):
                         item.setForeground(QBrush(QColor("#FBBF24")))
                     elif cname == "fix":
@@ -2828,6 +2869,10 @@ def _build_qt_app():
                 if not inc_keys:
                     QMessageBox.information(self, "안내", "믹싱할 트랙을 최소 1개 이상 선택해 주세요.")
                     return None
+            focus_keys = None
+            if self.project and self._focus_keys:
+                focus_keys = [t.key for t in self.project.tracks
+                              if t.role != "unused" and t.key in self._focus_keys and t.key not in self._excluded_keys] or None
             return MixSettings(
                 target_lufs=TARGETS[self.cb_target.currentText()],
                 reverb=self.chk_reverb.isChecked(),
@@ -2845,6 +2890,8 @@ def _build_qt_app():
                 ref_strength=self.sld_ref.value() / 100.0,
                 ref_loudness=self.chk_ref_loud.isChecked(),
                 include_keys=inc_keys,
+                focus_keys=focus_keys,
+                focus_boost_db=FOCUS_BOOSTS[self.cb_focus_boost.currentText()],
             )
 
         def start_render(self, preview: bool):

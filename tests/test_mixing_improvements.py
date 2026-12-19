@@ -285,3 +285,34 @@ def test_subset_mixing_adapts_eq_balance_and_ducking_to_selection(tmp_path):
     assert rep_vox["subset_mode"] == "vocal_only"
 
 
+def test_focus_tracks_boost_fader_and_clarity_on_any_export(tmp_path):
+    t = np.arange(FS * 8) / FS
+    vox = 0.25 * sum(np.sin(2 * np.pi * 360.0 * k * t) / k for k in range(1, 6))
+    keys = 0.2 * (np.sin(2 * np.pi * 330 * t) + np.sin(2 * np.pi * 495 * t))
+    bass = 0.3 * np.sin(2 * np.pi * 65 * t)
+    for name, sig in (("vox", vox), ("keys", keys), ("bass", bass)):
+        sf.write(tmp_path / f"{name}.wav", sig, FS)
+    proj = Project(discover([tmp_path]))
+    analyze(proj, auto_roles=False)
+    by_name = {tr.name: tr for tr in proj.tracks}
+    by_name["vox"].role = "lead_vocal"
+    by_name["keys"].role = "keys"
+    by_name["bass"].role = "bass"
+
+    # Full mix (no include_keys) with keys marked as focused (+3.5 dB)
+    fk = [by_name["keys"].key]
+    pl = plan(proj, auto_fix=False, focus_keys=fk)
+    keys_eq = pl[by_name["keys"].key].eq
+    assert not any(b.freq == 2800 and b.gain_db < 0 for b in keys_eq)
+    assert any(b.freq == 3000 and b.gain_db > 0 for b in keys_eq)
+
+    rep_base = render(proj, MixSettings(reverb=False), tmp_path / "base.wav")
+    rep_foc = render(proj, MixSettings(reverb=False, focus_keys=fk, focus_boost_db=3.5), tmp_path / "foc.wav")
+    f_base = {tr["name"]: tr["fader_db"] for tr in rep_base["tracks"]}
+    f_foc = {tr["name"]: tr["fader_db"] for tr in rep_foc["tracks"]}
+    assert f_foc["keys"] - f_base["keys"] > 2.5
+    assert rep_foc["focus_tracks"] == ["keys"]
+    assert rep_foc["focus_boost_db"] == 3.5
+
+
+

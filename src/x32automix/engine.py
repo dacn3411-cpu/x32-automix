@@ -121,6 +121,8 @@ class MixSettings:
     ref_strength: float = 0.6  # 0..1, how far to go toward the reference
     ref_loudness: bool = True  # also take the reference's loudness (limited to -16..-9 LUFS)
     include_keys: list[str] | None = None  # None = all active tracks; otherwise mix only these track keys
+    focus_keys: list[str] | None = None  # user-emphasized tracks (fader + clarity lift, lighter ducking)
+    focus_boost_db: float = 3.0  # gain boost applied to focused tracks
 
 
 class Project:
@@ -471,11 +473,20 @@ def _subset_profile(roles: set[str], n_harmonic: int) -> str:
     return "full"
 
 
+_FOCUS_CLARITY_HZ = {
+    "bass": 900.0, "kick": 3500.0, "kick_out": 80.0, "snare": 4000.0, "snare_bottom": 6000.0,
+    "keys": 3000.0, "electric_guitar": 3000.0, "acoustic_guitar": 3200.0,
+    "synth": 2500.0, "brass": 3200.0, "strings": 3200.0,
+}
+
+
 def plan(project: Project, auto_fix: bool = True, room: bool = True, edrum: bool = False,
-         include_keys: set[str] | list[str] | None = None) -> dict[str, StripPlan]:
+         include_keys: set[str] | list[str] | None = None,
+         focus_keys: set[str] | list[str] | None = None) -> dict[str, StripPlan]:
     if not project.analyzed:
         raise RuntimeError("analyze() first")
     inc = set(include_keys) if include_keys is not None else None
+    foc = set(focus_keys) if focus_keys is not None else set()
     plans: dict[str, StripPlan] = {}
     groups: dict[str, list[Track]] = {}
     for t in project.tracks:
@@ -495,11 +506,13 @@ def plan(project: Project, auto_fix: bool = True, room: bool = True, edrum: bool
                 hpf_hz, eq_bands = pr.hpf_hz, list(pr.eq)
                 # Subset-aware EQ: no missing-vocal hole in MR/instrumental mixes; gentler pocket in intimate duets
                 if role in DUCK_ROLES:
-                    if mode == "instrumental":
+                    if mode == "instrumental" or t.key in foc:
                         eq_bands = [b for b in eq_bands if not (b.kind == "peak" and b.freq == 2800 and b.gain_db < 0)]
                     elif mode == "intimate_duet":
                         eq_bands = [replace(b, gain_db=-1.2) if (b.kind == "peak" and b.freq == 2800 and b.gain_db < 0) else b
                                     for b in eq_bands]
+                if t.key in foc:
+                    eq_bands.append(EqBand("peak", _FOCUS_CLARITY_HZ.get(role, 3000.0), 1.5, 1.1))
             corr = hpf_level_correction_db(st, hpf_hz)
             loud, noise = st.loud_db + corr, st.noise_db + corr
             gate_thr = None
@@ -666,7 +679,9 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     fs = project.fs
     if getattr(project, "streams", None) and any(t.role in probe.VOCAL_ROLES and t.voice is None for t in project.tracks):
         probe.auto_voices(project)
-    plans = plan(project, settings.auto_fix, settings.room, settings.edrum, settings.include_keys)
+    focus_set = set(settings.focus_keys) if settings.focus_keys else set()
+    focus_boost = float(np.clip(settings.focus_boost_db, 0.0, 9.0)) if focus_set else 0.0
+    plans = plan(project, settings.auto_fix, settings.room, settings.edrum, settings.include_keys, focus_set)
     if settings.auto_fix:
         probe.refine(project, plans, settings.edrum)
     where = {t.key: (t.stream, t.channel) for t in project.tracks}
@@ -751,7 +766,8 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
         share = 10 * math.log10(n_role) * pr.share_factor if n_role > 1 else 0.0
         if np.isfinite(p.processed_lufs):
             rel_target = _eff_target(t.role) - top_target
-            p.fader_db = ANCHOR_LUFS + rel_target - share - p.processed_lufs + t.gain_db
+            f_boost = focus_boost if t.key in focus_set else 0.0
+            p.fader_db = ANCHOR_LUFS + rel_target - share - p.processed_lufs + t.gain_db + f_boost
         else:
             p.fader_db = -math.inf
         p.fader_db = float(min(p.fader_db, 24.0))  # sanity cap
@@ -826,6 +842,7 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
         mix = np.zeros((n, 2))
         send = np.zeros(n)
         duck_g = leveling.sample_gain(duck_curve, offset, n, hop) if duck_curve is not None else None
+        duck_g_focus = leveling.sample_gain(duck_curve * 0.35, offset, n, hop) if duck_curve is not None else None
         for t in active:
             p = plans[t.key]
             if not np.isfinite(p.fader_db):
@@ -839,9 +856,10 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
                 if monitor:
                     tel3[t.key]["ride_db"] = float(20 * np.log10(np.mean(rg) + 1e-9))
             elif duck_g is not None and t.role in DUCK_ROLES:
-                y = y * duck_g
+                dg = duck_g_focus if t.key in focus_set else duck_g
+                y = y * dg
                 if monitor:
-                    tel3[t.key]["ride_db"] = float(20 * np.log10(np.mean(duck_g) + 1e-9))
+                    tel3[t.key]["ride_db"] = float(20 * np.log10(np.mean(dg) + 1e-9))
             if levels is not None:
                 levels[t.key] = rms_db(y)
             if write_stems and t.key in stem_files:
@@ -1061,6 +1079,9 @@ def render(project: Project, settings: MixSettings, out_path: str | Path,
     report = build_report(project, plans, settings, out_path, final_lufs, float(dsp.lin_to_db(peak)),
                           gain_db, glue_thr, stem_dir, float(dsp.lin_to_db(tp_peak)), warnings)
     report["subset_mode"] = subset_mode
+    if focus_set:
+        report["focus_tracks"] = [t.name for t in active if t.key in focus_set]
+        report["focus_boost_db"] = round(focus_boost, 1)
     if level_info:
         report["auto_level"] = level_info
     if match is not None and settings.reference is not None:
