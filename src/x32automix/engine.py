@@ -95,6 +95,11 @@ class StripPlan:
     invert: bool = False  # polarity, mic alignment
     exp_thr_db: float | None = None  # vocal expander threshold
     debleed: list = field(default_factory=list)  # [{source, refs, fir, level_db}]
+    comp2_thr_db: float | None = None  # 2nd-stage smooth leveling compressor (vocals)
+    comp2_ratio: float = 2.5
+    comp2_attack_ms: float = 18.0
+    comp2_release_ms: float = 180.0
+    deess_db: float | None = None  # max split-band de-esser attenuation (vocals)
 
 
 @dataclass
@@ -362,6 +367,94 @@ EXPANDER_ROLES = probe.VOCAL_ROLES
 LEAD_ROLES = {"lead_vocal", "speech"}
 DUCK_ROLES = {"electric_guitar", "acoustic_guitar", "keys", "synth", "strings", "brass", "other"}
 
+# Target vocal tonal balance relative to each singer's own midrange body (500-1250 Hz = 0 dB)
+_VOCAL_TARGETS = {
+    "lead_vocal": (-4.0, -2.5, -10.0, -14.0),     # mud, presence, harshness, air
+    "backing_vocal": (-6.0, -4.5, -11.0, -13.0),
+    "speech": (-4.5, -3.0, -10.5, -16.0),
+}
+
+
+def adaptive_vocal_plan(stats: TrackStats, role: str, voice: str | None, f0: float | None,
+                        slot_idx: int = 0, n_slots: int = 1) -> tuple[float | None, list[EqBand]]:
+    """Compute per-singer HPF and EQ bands from this vocalist's own measured spectrum & pitch.
+
+    Instead of applying identical fixed EQ to every male/female singer, measures
+    each singer's mud (180-360 Hz), presence (2-4.2 kHz), harshness (5-7.5 kHz),
+    and air (9-14 kHz) relative to their own midrange body (500-1250 Hz) and nudges
+    them toward a balanced vocal target while staggering presence frequencies across
+    multiple vocalists.
+    """
+    veq = voice_eq_for(role, voice)
+    pr = ROLES[role]
+    if f0 is not None and f0 > 60.0:
+        base_hpf = float(np.clip(f0 * 0.58, 75.0, 145.0))
+        hpf_hz = round(min(base_hpf + 20.0, 160.0) if role == "backing_vocal" else base_hpf, 1)
+    else:
+        hpf_hz = veq[0] if veq is not None else pr.hpf_hz
+
+    if not stats.band_db or len(stats.band_db) != len(stats.band_freqs):
+        return hpf_hz, (list(veq[1]) if veq is not None else list(pr.eq))
+    f = np.asarray(stats.band_freqs, dtype=float)
+    d = np.asarray(stats.band_db, dtype=float)
+    if float(np.max(d)) <= -100.0:
+        return hpf_hz, (list(veq[1]) if veq is not None else list(pr.eq))
+
+    def zone_db(lo: float, hi: float) -> float | None:
+        m = (f >= lo) & (f <= hi)
+        return float(np.median(d[m])) if np.any(m) else None
+
+    body = zone_db(500, 1250)
+    if body is None or body <= -100.0:
+        return hpf_hz, (list(veq[1]) if veq is not None else list(pr.eq))
+
+    mud_tgt, pres_tgt, harsh_tgt, air_tgt = _VOCAL_TARGETS.get(role, _VOCAL_TARGETS["lead_vocal"])
+    bands: list[EqBand] = []
+
+    # 1. Mud / proximity control (180-360 Hz)
+    mud = zone_db(180, 360)
+    if mud is not None:
+        g_mud = float(np.clip((mud_tgt - (mud - body)) * 0.65, -5.0, 1.5))
+        if abs(g_mud) >= 0.4:
+            f_mud = 230.0 if (voice == "male" or (f0 and f0 < 220)) else (320.0 if (voice == "female" or (f0 and f0 > 290)) else 270.0)
+            bands.append(EqBand("peak", f_mud, round(g_mud, 1), 1.2))
+
+    # 2. Presence / clarity tailored to each singer's pitch and staggered across multiple singers
+    pres = zone_db(2000, 4200)
+    if pres is not None:
+        g_pres = float(np.clip((pres_tgt - (pres - body)) * 0.65, -2.0, 4.5))
+        if abs(g_pres) >= 0.4:
+            if f0 is not None and f0 > 60.0:
+                f_pres = float(np.clip(2400.0 + (f0 - 130.0) / 290.0 * 1500.0, 2400.0, 3900.0))
+            elif voice == "male":
+                f_pres = 2500.0
+            elif voice == "female":
+                f_pres = 3800.0
+            else:
+                f_pres = 3100.0
+            if n_slots > 1:
+                f_pres = float(np.clip(f_pres + np.linspace(-250.0, 250.0, n_slots)[slot_idx], 2200.0, 4300.0))
+            bands.append(EqBand("peak", round(f_pres), round(g_pres, 1), 1.1))
+
+    # 3. Cut-only harshness / sibilance guard (5-7.5 kHz)
+    harsh = zone_db(5000, 7500)
+    if harsh is not None:
+        g_harsh = float(np.clip((harsh_tgt - (harsh - body)) * 0.65, -3.5, 0.0))
+        if g_harsh <= -0.4:
+            bands.append(EqBand("peak", 6000.0, round(g_harsh, 1), 1.6))
+        elif role == "backing_vocal" and (harsh - body) < harsh_tgt + 1.0:
+            bands.append(EqBand("peak", 5200.0, 1.5, 1.0))
+
+    # 4. Safe air shelf (9-14 kHz) — only if mic actually carries upper-air content
+    air = zone_db(9000, 14000)
+    if air is not None and (air - body) > -35.0:
+        g_air = float(np.clip((air_tgt - (air - body)) * 0.5, -2.0, 3.0))
+        if abs(g_air) >= 0.4:
+            f_air = 11000.0 if (voice == "female" or (f0 and f0 > 290)) else 10000.0
+            bands.append(EqBand("highshelf", f_air, round(g_air, 1), 0.7))
+
+    return hpf_hz, bands
+
 
 def plan(project: Project, auto_fix: bool = True, room: bool = True, edrum: bool = False) -> dict[str, StripPlan]:
     if not project.analyzed:
@@ -374,27 +467,42 @@ def plan(project: Project, auto_fix: bool = True, room: bool = True, edrum: bool
     for role, tracks in groups.items():
         pr = ROLES[role]
         pans = _auto_pans(tracks, pr)
-        for t in tracks:
+        is_vocal = role in probe.VOCAL_ROLES
+        for idx, t in enumerate(tracks):
             st = t.stats or TrackStats()
-            veq = voice_eq_for(role, t.voice)
-            hpf_hz = veq[0] if veq is not None else pr.hpf_hz
-            eq_bands = list(veq[1]) if veq is not None else list(pr.eq)
+            if is_vocal:
+                hpf_hz, eq_bands = adaptive_vocal_plan(st, role, t.voice, t.voice_f0, idx, len(tracks))
+            else:
+                hpf_hz, eq_bands = pr.hpf_hz, list(pr.eq)
             corr = hpf_level_correction_db(st, hpf_hz)
             loud, noise = st.loud_db + corr, st.noise_db + corr
             gate_thr = None
             if pr.gate and loud - noise > 12 and not (edrum and role in probe.DRUM_ROLES):
                 gate_thr = noise + 0.5 * (loud - noise)
-            comp_thr = loud - pr.comp_depth_db if np.isfinite(loud) else None
+            # Vocals use 2-stage serial compression (fast peak catcher + smooth LA-2A leveler)
+            if is_vocal and np.isfinite(loud):
+                comp_thr = loud - 5.0
+                comp_ratio, comp_att, comp_rel = 3.5, 3.0, 60.0
+                comp2_thr = loud - 11.0
+                comp2_ratio, comp2_att, comp2_rel = 2.5, 18.0, 180.0
+            else:
+                comp_thr = loud - pr.comp_depth_db if np.isfinite(loud) else None
+                comp_ratio, comp_att, comp_rel = pr.comp_ratio, pr.comp_attack_ms, pr.comp_release_ms
+                comp2_thr, comp2_ratio, comp2_att, comp2_rel = None, 2.5, 18.0, 180.0
             # vocal mics: pull the bleed between phrases down smoothly with a soft-knee expander
             exp_thr = (noise + 0.5 * (loud - noise)
                        if auto_fix and t.auto_fix and role in EXPANDER_ROLES and loud - noise > 12 else None)
+            deess_db = 5.0 if (is_vocal and auto_fix and t.auto_fix) else None
             pan = pans[t.key]
             plans[t.key] = StripPlan(
                 hpf_hz=hpf_hz, lpf_hz=pr.lpf_hz, eq=eq_bands,
                 corrective_eq=corrective_eq(st, pr), gate_thr_db=gate_thr,
-                comp_thr_db=comp_thr, comp_ratio=pr.comp_ratio,
-                comp_attack_ms=pr.comp_attack_ms, comp_release_ms=pr.comp_release_ms,
-                pan=pan, reverb_send_db=pr.reverb_send_db, exp_thr_db=exp_thr)
+                comp_thr_db=comp_thr, comp_ratio=comp_ratio,
+                comp_attack_ms=comp_att, comp_release_ms=comp_rel,
+                pan=pan, reverb_send_db=pr.reverb_send_db, exp_thr_db=exp_thr,
+                comp2_thr_db=comp2_thr, comp2_ratio=comp2_ratio,
+                comp2_attack_ms=comp2_att, comp2_release_ms=comp2_rel,
+                deess_db=deess_db)
     return plans
 
 
@@ -424,6 +532,22 @@ def strip_sos(p: StripPlan, fs: float) -> np.ndarray:
     return np.array(sos) if sos else np.zeros((0, 6))
 
 
+def _split_strip_sos(p: StripPlan, fs: float) -> tuple[np.ndarray, np.ndarray]:
+    """Split filters into pre-comp subtractive cleanup and post-comp additive tone shaping."""
+    pre, post = [], []
+    if p.hpf_hz:
+        for qq in (0.5412, 1.3066):
+            pre.append(dsp.biquad("highpass", fs, p.hpf_hz, q=qq))
+    if p.lpf_hz:
+        pre.append(dsp.biquad("lowpass", fs, p.lpf_hz, q=0.707))
+    for b in p.corrective_eq:
+        pre.append(dsp.biquad(b.kind, fs, b.freq, b.gain_db, b.q))
+    for b in p.eq:
+        (pre if b.gain_db <= 0 else post).append(dsp.biquad(b.kind, fs, b.freq, b.gain_db, b.q))
+    return (np.array(pre) if pre else np.zeros((0, 6)),
+            np.array(post) if post else np.zeros((0, 6)))
+
+
 def strip_response(p: StripPlan, fs: float, n: int = 96) -> tuple[np.ndarray, np.ndarray]:
     """Magnitude response (Hz, dB) of the filters the strip really applies."""
     f = np.geomspace(20, min(20000, fs * 0.48), n)
@@ -435,7 +559,7 @@ def strip_response(p: StripPlan, fs: float, n: int = 96) -> tuple[np.ndarray, np
 
 
 class Strip:
-    """A channel strip: debleed -> align -> HPF/LPF -> EQ -> gate/expander -> comp."""
+    """Stacked channel strip: debleed -> align -> pre-EQ -> gate/expander -> comp1 -> comp2 -> de-esser -> post-EQ."""
 
     def __init__(self, p: StripPlan, fs: float, where: dict[str, tuple[int, int]] | None = None):
         # bleed removal: subtract FIR(reference DI/electronic tracks); `where` maps key -> (stream, channel)
@@ -443,13 +567,19 @@ class Strip:
                         for d in p.debleed] if where else []
         self.delay = dsp.DelayLine(p.delay) if p.delay else None
         self.sign = -1.0 if p.invert else 1.0
+        pre_sos, post_sos = _split_strip_sos(p, fs)
+        self.filt = dsp.SosFilter(strip_sos(p, fs))
+        self.pre_filt = dsp.SosFilter(pre_sos) if len(post_sos) else self.filt
+        self.post_filt = dsp.SosFilter(post_sos) if len(post_sos) else None
+        self.gate = dsp.Gate(fs, p.gate_thr_db) if p.gate_thr_db is not None else None
         self.exp = (dsp.Expander(fs, p.exp_thr_db, ratio=2.5, range_db=-10.0,
                                  attack_ms=4.0, release_ms=220.0, knee_db=6.0)
                     if p.exp_thr_db is not None else None)
-        self.filt = dsp.SosFilter(strip_sos(p, fs))
-        self.gate = dsp.Gate(fs, p.gate_thr_db) if p.gate_thr_db is not None else None
         self.comp = (dsp.Compressor(fs, p.comp_thr_db, p.comp_ratio, p.comp_attack_ms, p.comp_release_ms)
                      if p.comp_thr_db is not None and p.comp_ratio > 1 else None)
+        self.comp2 = (dsp.Compressor(fs, p.comp2_thr_db, p.comp2_ratio, p.comp2_attack_ms, p.comp2_release_ms)
+                      if p.comp2_thr_db is not None and p.comp2_ratio > 1 else None)
+        self.deess = dsp.DeEsser(fs, max_cut_db=p.deess_db) if p.deess_db else None
         self.tel: dict = {}  # what this strip did to the last block (for live displays)
 
     def __call__(self, x: np.ndarray, blocks: list[np.ndarray] | None = None) -> np.ndarray:
@@ -460,7 +590,7 @@ class Strip:
             y = y - fir(sum(blocks[s][:, c] for s, c in refs))
         if self.delay:
             y = self.delay(y)
-        y = self.filt(y * self.sign)
+        y = self.pre_filt(y * self.sign)
         pre = _rms_db(y)
         if self.gate:
             y = self.gate(y)
@@ -469,11 +599,22 @@ class Strip:
             pre = _rms_db(y)
             y = self.exp(y)
             tel["exp_db"] = _rms_db(y) - pre
+        total_gr = None
         if self.comp:
             y = self.comp(y)
-            gr = self.comp.last_gr_db
-            tel["gr_db"] = float(np.mean(gr)) if len(gr) else 0.0
-            tel["gr_trace"] = _trace(gr)
+            total_gr = self.comp.last_gr_db
+        if self.comp2:
+            y = self.comp2(y)
+            total_gr = self.comp2.last_gr_db if total_gr is None else (total_gr + self.comp2.last_gr_db)
+        if total_gr is not None:
+            tel["gr_db"] = float(np.mean(total_gr)) if len(total_gr) else 0.0
+            tel["gr_trace"] = _trace(total_gr)
+        if self.deess:
+            y = self.deess(y)
+            dgr = self.deess.last_gr_db
+            tel["deess_db"] = float(np.mean(dgr)) if len(dgr) else 0.0
+        if self.post_filt:
+            y = self.post_filt(y)
         tel["out_db"] = _rms_db(y)
         return y
 
@@ -918,6 +1059,8 @@ def build_report(project, plans, settings, out_path, final_lufs, peak_db, gain_d
                 "reverb_send_db": p.reverb_send_db if settings.reverb else None,
                 "delay_ms": round(p.delay / project.fs * 1000, 2), "polarity_inverted": p.invert,
                 "expander_threshold_db": _r(p.exp_thr_db),
+                "comp2_threshold_db": _r(p.comp2_thr_db),
+                "deesser_max_cut_db": _r(p.deess_db),
                 "debleed": [{"source": d["source"], "level_db": d["level_db"]} for d in p.debleed],
             })
         tracks.append(d)

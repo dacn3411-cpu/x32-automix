@@ -251,6 +251,45 @@ class Expander:
         return x * db_to_lin((1.0 - open_smooth) * self.range_db)
 
 
+class DeEsser:
+    """Split-band dynamic de-esser (5-9.5 kHz sidechain, 4.5 kHz LR4 crossover).
+
+    Detects sibilance relative to wideband vocal energy so loud vowels stay open
+    while sharp S/Sh/Ch transients are smoothly attenuated without body pumping.
+    """
+
+    def __init__(self, fs: float, max_cut_db: float = 5.0, rel_thr_db: float = -10.0,
+                 abs_thr_db: float = -45.0, ratio: float = 4.0, xover_hz: float = 4500.0):
+        self.max_cut = max(max_cut_db, 0.0)
+        self.rel_thr = rel_thr_db
+        self.abs_thr = abs_thr_db
+        self.slope = 1.0 - 1.0 / max(ratio, 1.0)
+        hi_lim = min(9500.0, fs * 0.45)
+        lo_lim = min(5000.0, hi_lim * 0.7)
+        self.sc_bp = SosFilter(signal.butter(2, [lo_lim, hi_lim], "bandpass", fs=fs, output="sos"))
+        xo = min(xover_hz, fs * 0.4)
+        self.lp = SosFilter(np.array([biquad("lowpass", fs, xo, q=0.7071)] * 2))
+        self.hp = SosFilter(np.array([biquad("highpass", fs, xo, q=0.7071)] * 2))
+        self.det_s = OnePole(fs, 2.0)
+        self.det_w = OnePole(fs, 10.0)
+        self.smooth = AttackRelease(fs, 1.0, 45.0, init=0.0)
+        self.last_gr_db = np.zeros(0)
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        if self.max_cut <= 0 or not len(x):
+            self.last_gr_db = np.zeros(len(x))
+            return x
+        s = self.sc_bp(x)
+        s_db = 10 * np.log10(np.maximum(self.det_s(s * s), EPS)) + 3.01
+        w_db = 10 * np.log10(np.maximum(self.det_w(x * x), EPS)) + 3.01
+        over = np.where(s_db > self.abs_thr, np.maximum((s_db - w_db) - self.rel_thr, 0.0), 0.0)
+        gr = self.smooth(np.minimum(over * self.slope, self.max_cut))
+        self.last_gr_db = gr
+        lo = self.lp(x)
+        hi = self.hp(x)
+        return lo + hi * db_to_lin(-gr)
+
+
 class TruePeak:
     """Streaming 4x-oversampled peak detector (BS.1770-4 style interpolation).
 
