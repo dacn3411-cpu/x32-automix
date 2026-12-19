@@ -181,3 +181,68 @@ def test_nan_samples_sanitized_on_read(tmp_path):
     assert np.isfinite(proj.tracks[0].stats.loudness)
     rep = render(proj, MixSettings(reverb=False), tmp_path / "out.wav")
     assert np.isfinite(rep["result_lufs"])
+
+
+def test_deesser_reduces_sibilance_keeps_vowel_and_is_block_invariant():
+    t = np.arange(FS * 2) / FS
+    # 1s vowel (300 Hz) + 1s sharp sibilance (7 kHz)
+    vowel = 0.25 * np.sin(2 * np.pi * 300 * t[:FS])
+    sib = 0.25 * np.sin(2 * np.pi * 7000 * t[FS:])
+    x = np.concatenate([vowel, sib])
+    d1 = dsp.DeEsser(FS, max_cut_db=5.0)
+    y_full = d1(x)
+    d2 = dsp.DeEsser(FS, max_cut_db=5.0)
+    y_blk = np.concatenate([d2(x[i:i + 997]) for i in range(0, len(x), 997)])
+    assert np.allclose(y_full, y_blk, atol=1e-9)
+    # Vowel stays untouched (~0 dB change); sibilance is attenuated noticeably (> 2.5 dB)
+    v_ratio = np.std(y_full[FS // 4:FS]) / np.std(vowel[FS // 4:])
+    s_ratio = np.std(y_full[FS + FS // 4:]) / np.std(sib[FS // 4:])
+    assert v_ratio > 0.95
+    assert 20 * np.log10(s_ratio) < -2.5
+
+
+def test_adaptive_vocal_eq_differs_per_singer_and_staggers_presence():
+    from x32automix.engine import THIRD_OCT, adaptive_vocal_plan
+
+    f = THIRD_OCT
+    # Singer A: dark, muddy baritone (f0=145 Hz, excess 250 Hz, lacking 2-4 kHz)
+    d_dark = np.full(len(f), -30.0)
+    d_dark[(f >= 180) & (f <= 360)] = -24.0   # +6 dB above body -> muddy
+    d_dark[(f >= 2000) & (f <= 4200)] = -40.0  # -10 dB below body -> muffled
+    d_dark[(f >= 5000) & (f <= 7500)] = -44.0
+    st_dark = TrackStats(band_freqs=f.tolist(), band_db=d_dark.tolist())
+
+    # Singer B: bright, harsh soprano (f0=380 Hz, thin 250 Hz, excess 3 kHz & 6 kHz)
+    d_bright = np.full(len(f), -30.0)
+    d_bright[(f >= 180) & (f <= 360)] = -38.0   # thin
+    d_bright[(f >= 2000) & (f <= 4200)] = -28.0  # already bright (+2 dB above body)
+    d_bright[(f >= 5000) & (f <= 7500)] = -33.0  # harsh (-3 vs -10 target)
+    st_bright = TrackStats(band_freqs=f.tolist(), band_db=d_bright.tolist())
+
+    hpf_a, eq_a = adaptive_vocal_plan(st_dark, "lead_vocal", "male", 145.0, slot_idx=0, n_slots=2)
+    hpf_b, eq_b = adaptive_vocal_plan(st_bright, "lead_vocal", "female", 380.0, slot_idx=1, n_slots=2)
+
+    assert hpf_a < 95.0 and hpf_b > 130.0  # individual f0-based HPF
+    # Dark singer gets mud cut & strong presence boost
+    assert any(180 <= b.freq <= 360 and b.gain_db < -2.0 for b in eq_a)
+    assert any(2000 <= b.freq <= 4200 and b.gain_db > 2.5 for b in eq_a)
+    # Bright singer gets harshness cut & no presence boost (trimmed instead)
+    assert any(5000 <= b.freq <= 7500 and b.gain_db < -1.5 for b in eq_b)
+    assert not any(2000 <= b.freq <= 4200 and b.gain_db > 0 for b in eq_b)
+
+
+def test_vocal_plan_stacks_two_stage_comp_and_deesser():
+    proj = Project.__new__(Project)
+    v = Track("lead", 0, 0, "lead_vocal", voice="male")
+    v.stats = TrackStats(loud_db=-12.0, noise_db=-50.0)
+    b = Track("bass", 0, 1, "bass")
+    b.stats = TrackStats(loud_db=-14.0, noise_db=-55.0)
+    proj.tracks = [v, b]
+    proj.analyzed = True
+    pl = plan(proj, auto_fix=True)
+    pv, pb = pl[v.key], pl[b.key]
+    assert pv.comp_thr_db is not None and pv.comp2_thr_db is not None
+    assert pv.comp_attack_ms < pv.comp2_attack_ms  # fast peak catcher + slower leveler
+    assert pv.deess_db is not None and pv.deess_db > 0
+    assert pb.comp2_thr_db is None and pb.deess_db is None  # instruments keep single comp
+
