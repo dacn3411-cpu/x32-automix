@@ -35,35 +35,37 @@ FORMATS = {
     "WAV 16비트": "wav16",
     "FLAC": "flac",
 }
-COLS = ("no", "name", "role", "voice", "conf", "fix", "trim", "pan", "peak", "lufs")
+COLS = ("mix", "no", "name", "role", "voice", "conf", "fix", "trim", "pan", "peak", "lufs")
 LOW_CONF = 0.6  # guessed roles below this are highlighted for the user to check
 DEFAULT_TPL = Path(os.environ.get("APPDATA") or Path.home()) / "X32AutoMix" / "default_roles.json"
 VOICE_TXT = {"male": "남", "female": "여", "mixed": "혼성"}
 LISTEN_WAV = Path(tempfile.gettempdir()) / "x32automix_listen.wav"
 
+# Option 3 X32 Hardware Console OLED Scribble Strip role colors
 ROLE_COLORS = {
-    "lead_vocal": "#A78BFA",
-    "backing_vocal": "#C084FC",
-    "speech": "#D98CB3",
-    "kick": "#C88A3B",
-    "snare": "#D17B47",
-    "kick_out": "#B87A33",
-    "snare_bottom": "#C46A3A",
-    "cymbal": "#D4B94F",
-    "hihat": "#C7A64B",
-    "tom": "#C97542",
-    "overhead": "#BFA84B",
-    "drums": "#C88A3B",
-    "bass": "#3E9E7A",
-    "electric_guitar": "#4D94C4",
-    "acoustic_guitar": "#6495C7",
-    "keys": "#7A82C7",
-    "synth": "#8D7CC7",
-    "brass": "#C46B7A",
-    "strings": "#79A3C7",
-    "room": "#4B9C92",
-    "other": "#7E7E7E",
-    "unused": "#555555",
+    "lead_vocal": "#06B6D4",      # bright cyan
+    "backing_vocal": "#22D3EE",   # light cyan
+    "speech": "#38BDF8",          # sky cyan
+    "kick": "#F97316",            # vivid orange
+    "snare": "#FB923C",           # orange
+    "kick_out": "#EA580C",        # deep orange
+    "snare_bottom": "#F59E0B",    # amber-orange
+    "cymbal": "#EAB308",          # gold
+    "hihat": "#FACC15",           # yellow-gold
+    "tom": "#FB923C",             # orange
+    "overhead": "#EAB308",        # gold
+    "drums": "#F97316",           # vivid orange
+    "bass": "#2563EB",            # deep console blue
+    "electric_guitar": "#FACC15", # vivid yellow
+    "acoustic_guitar": "#FDE047", # warm yellow
+    "keys": "#22C55E",            # emerald green
+    "synth": "#A855F7",           # violet
+    "brass": "#EC4899",           # magenta
+    "strings": "#818CF8",         # indigo
+    "percussion": "#F59E0B",      # amber
+    "room": "#14B8A6",            # teal
+    "other": "#64748B",           # slate
+    "unused": "#334155",          # dark slate
 }
 
 
@@ -1399,6 +1401,34 @@ def _build_qt_app():
             row2.addStretch()
             row2.addWidget(hint)
             sb_l.addLayout(row2)
+
+            # Row 3: Per-track mix inclusion selector (full / vocals / instruments / custom)
+            self._excluded_keys: set[str] = set()
+            row3 = QHBoxLayout()
+            row3.setSpacing(6)
+            lbl_inc = QLabel("믹싱 포함:")
+            lbl_inc.setObjectName("Muted")
+            btn_inc_all = QPushButton("전체 선택")
+            btn_inc_all.clicked.connect(lambda: self._select_mix_tracks("all"))
+            btn_inc_none = QPushButton("전체 해제")
+            btn_inc_none.clicked.connect(lambda: self._select_mix_tracks("none"))
+            btn_inc_vox = QPushButton("보컬만")
+            btn_inc_vox.clicked.connect(lambda: self._select_mix_tracks("vocals"))
+            btn_inc_inst = QPushButton("악기만 (MR)")
+            btn_inc_inst.clicked.connect(lambda: self._select_mix_tracks("instruments"))
+            for b in (btn_inc_all, btn_inc_none, btn_inc_vox, btn_inc_inst):
+                self._register_action(b)
+            self.lbl_mix_sel = QLabel("")
+            self.lbl_mix_sel.setObjectName("SessionPill")
+            self.lbl_mix_sel.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+            row3.addWidget(lbl_inc)
+            row3.addWidget(btn_inc_all)
+            row3.addWidget(btn_inc_none)
+            row3.addWidget(btn_inc_vox)
+            row3.addWidget(btn_inc_inst)
+            row3.addStretch()
+            row3.addWidget(self.lbl_mix_sel)
+            sb_l.addLayout(row3)
             left_l.addWidget(sub_bar)
 
             # Stacked widget: Empty drop zone vs Track table
@@ -1411,7 +1441,7 @@ def _build_qt_app():
             dz_l.setAlignment(Qt.AlignmentFlag.AlignCenter)
             dz_l.setSpacing(10)
             dz_title = QLabel("X-Live 세션 폴더 또는 멀티트랙 WAV 파일을 여기에 드래그하세요")
-            dz_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #EDE9FE;")
+            dz_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #E6EDF7;")
             dz_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
             dz_sub = QLabel("00000001.WAV 세션 폴더 및 WAV / FLAC / AIFF 멀티트랙 지원")
             dz_sub.setObjectName("Muted")
@@ -1435,7 +1465,7 @@ def _build_qt_app():
 
             # Page 1: Track Table
             self.table = QTableWidget(0, len(COLS))
-            headers = ["#", "트랙 이름", "역할", "목소리", "신뢰도", "자동보정", "트림 dB", "팬", "입력 피크", "입력 LUFS"]
+            headers = ["믹싱", "#", "트랙 이름", "역할", "목소리", "신뢰도", "자동보정", "트림 dB", "팬", "입력 피크", "입력 LUFS"]
             self.table.setHorizontalHeaderLabels(headers)
             self.table.verticalHeader().setVisible(False)
             self.table.verticalHeader().setDefaultSectionSize(34)
@@ -1445,17 +1475,18 @@ def _build_qt_app():
             self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
             self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             self.table.customContextMenuRequested.connect(self._on_table_context_menu)
+            self.table.cellClicked.connect(self._on_cell_clicked)
             self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
 
             hh = self.table.horizontalHeader()
-            widths = [40, 170, 155, 58, 66, 68, 72, 62, 92, 82]
+            widths = [44, 38, 165, 150, 56, 62, 66, 68, 58, 90, 80]
             for i, w in enumerate(widths):
                 self.table.setColumnWidth(i, w)
-                mode = QHeaderView.ResizeMode.Stretch if i == 1 else QHeaderView.ResizeMode.Interactive
+                mode = QHeaderView.ResizeMode.Stretch if COLS[i] == "name" else QHeaderView.ResizeMode.Interactive
                 hh.setSectionResizeMode(i, mode)
 
-            self.table.setItemDelegateForColumn(2, RoleDotDelegate(self.table))
-            self.table.setItemDelegateForColumn(8, PeakMeterDelegate(self.table))
+            self.table.setItemDelegateForColumn(COLS.index("role"), RoleDotDelegate(self.table))
+            self.table.setItemDelegateForColumn(COLS.index("peak"), PeakMeterDelegate(self.table))
             self.stack.addWidget(self.table)
 
             left_l.addWidget(self.stack, 1)
@@ -2359,6 +2390,7 @@ def _build_qt_app():
 
         def _handle_loaded(self, streams):
             self.project = Project(streams)
+            self._excluded_keys.clear()
             p = self.project
             has_osc_roles = self._apply_session_meta(p)
             self.session_pill.setText(
@@ -2401,6 +2433,57 @@ def _build_qt_app():
             self.signals.finished.emit("analyzed", n)
 
         # ------------------------------------------------------------------ Table
+        def _select_mix_tracks(self, mode: str):
+            if not self.project or self._busy():
+                return
+            self._excluded_keys.clear()
+            for t in self.project.tracks:
+                if t.role == "unused":
+                    continue
+                if mode == "none":
+                    self._excluded_keys.add(t.key)
+                elif mode == "vocals" and t.role not in VOCAL_ROLES:
+                    self._excluded_keys.add(t.key)
+                elif mode == "instruments" and t.role in VOCAL_ROLES:
+                    self._excluded_keys.add(t.key)
+            self._refresh_table()
+
+        def _update_mix_selection_badge(self):
+            if not self.project:
+                self.lbl_mix_sel.setText("")
+                return
+            usable = [t for t in self.project.tracks if t.role != "unused"]
+            chosen = [t for t in usable if t.key not in self._excluded_keys]
+            if not usable:
+                self.lbl_mix_sel.setText("트랙 없음")
+                return
+            roles = {t.role for t in chosen}
+            has_v = bool(roles & VOCAL_ROLES)
+            has_i = bool(roles - VOCAL_ROLES)
+            if not chosen:
+                tag = "선택 없음"
+            elif has_v and not has_i:
+                tag = "보컬만 맞춤"
+            elif has_i and not has_v:
+                tag = "악기만(MR) 맞춤"
+            elif len(chosen) < len(usable):
+                tag = "선택 조합 맞춤"
+            else:
+                tag = "전체 믹스"
+            self.lbl_mix_sel.setText(f"선택 {len(chosen)}/{len(usable)} · {tag}")
+
+        def _on_cell_clicked(self, row: int, col: int):
+            if not self.project or self._busy() or COLS[col] != "mix":
+                return
+            t = self.project.tracks[row]
+            if t.role == "unused":
+                return
+            if t.key in self._excluded_keys:
+                self._excluded_keys.remove(t.key)
+            else:
+                self._excluded_keys.add(t.key)
+            self._refresh_table()
+
         def _refresh_table(self):
             self._refreshing = True
             selected_rows = {idx.row() for idx in self.table.selectionModel().selectedRows()}
@@ -2408,6 +2491,7 @@ def _build_qt_app():
             if not self.project:
                 self._refreshing = False
                 self._update_review_badge()
+                self._update_mix_selection_badge()
                 return
 
             self.table.setRowCount(len(self.project.tracks))
@@ -2423,9 +2507,12 @@ def _build_qt_app():
                 voice_txt = _fmt_voice(t)
 
                 is_unused = t.role == "unused"
+                is_excluded = (not is_unused) and (t.key in self._excluded_keys)
                 is_unsure = _unsure(t)
+                mix_txt = "—" if is_unused else ("☐" if is_excluded else "☑")
 
                 vals = [
+                    mix_txt,
                     str(i + 1),
                     t.name,
                     f"   {ROLES[t.role].label}",
@@ -2438,30 +2525,33 @@ def _build_qt_app():
                     lufs_txt,
                 ]
                 for c, text in enumerate(vals):
+                    cname = COLS[c]
                     item = QTableWidgetItem(text)
-                    if c in (0, 3, 4, 5, 6, 7, 8, 9):
+                    if cname in ("mix", "no", "voice", "conf", "fix", "trim", "pan", "peak", "lufs"):
                         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     else:
                         item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
 
-                    if c in (0, 4, 6, 7, 8, 9):
+                    if cname in ("no", "conf", "trim", "pan", "peak", "lufs"):
                         item.setFont(MONO_FONT)
 
-                    if c == 2:
+                    if cname == "role":
                         item.setData(Qt.ItemDataRole.UserRole, t.role)
-                    elif c == 8:
+                    elif cname == "peak":
                         item.setData(Qt.ItemDataRole.UserRole, peak_val)
                         item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
 
                     # Color coding
-                    if is_unused:
-                        item.setForeground(QBrush(QColor("#64748B")))
-                    elif is_unsure and c in (1, 2, 3, 4):
+                    if is_unused or is_excluded:
+                        item.setForeground(QBrush(QColor("#526075")))
+                    elif cname == "mix":
+                        item.setForeground(QBrush(QColor("#38BDF8")))
+                    elif is_unsure and cname in ("name", "role", "voice", "conf"):
                         item.setForeground(QBrush(QColor("#FBBF24")))
-                    elif c == 5:
-                        item.setForeground(QBrush(QColor("#34D399" if t.auto_fix else "#64748B")))
-                    elif c == 8 and peak_val is not None and peak_val > -1.0:
-                        item.setForeground(QBrush(QColor("#F87171")))
+                    elif cname == "fix":
+                        item.setForeground(QBrush(QColor("#22C55E" if t.auto_fix else "#64748B")))
+                    elif cname == "peak" and peak_val is not None and peak_val > -1.0:
+                        item.setForeground(QBrush(QColor("#EF4444")))
 
                     self.table.setItem(i, c, item)
 
@@ -2470,6 +2560,7 @@ def _build_qt_app():
                     self.table.selectRow(r)
             self._refreshing = False
             self._update_review_badge()
+            self._update_mix_selection_badge()
 
         def _update_review_badge(self):
             if not self.project:
@@ -2730,6 +2821,13 @@ def _build_qt_app():
                 QMessageBox.critical(self, "입력 오류", "구간 시작은 0 이상, 길이는 0보다 커야 합니다.")
                 return None
             fmt_key = FORMATS[self.cb_fmt.currentText()]
+            inc_keys = None
+            if self.project and self._excluded_keys:
+                inc_keys = [t.key for t in self.project.tracks
+                            if t.role != "unused" and t.key not in self._excluded_keys]
+                if not inc_keys:
+                    QMessageBox.information(self, "안내", "믹싱할 트랙을 최소 1개 이상 선택해 주세요.")
+                    return None
             return MixSettings(
                 target_lufs=TARGETS[self.cb_target.currentText()],
                 reverb=self.chk_reverb.isChecked(),
@@ -2746,6 +2844,7 @@ def _build_qt_app():
                 reference=self.ref_profile,
                 ref_strength=self.sld_ref.value() / 100.0,
                 ref_loudness=self.chk_ref_loud.isChecked(),
+                include_keys=inc_keys,
             )
 
         def start_render(self, preview: bool):
